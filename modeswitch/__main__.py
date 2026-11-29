@@ -1,0 +1,87 @@
+"""Command line entry point.
+
+    python -m modeswitch            run in the background (tray icon + hotkeys)
+    python -m modeswitch editor     open the editor
+    python -m modeswitch next       switch to the next mode once and exit
+    python -m modeswitch apply NAME switch to a mode by name and exit
+    python -m modeswitch windows    list open windows (for debugging matches)
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import logging.handlers
+import sys
+
+from . import config, winapi
+
+
+def _setup_logging(verbose: bool) -> None:
+    handlers: list[logging.Handler] = [
+        logging.handlers.RotatingFileHandler(config.log_path(), maxBytes=1_000_000, backupCount=2,
+                                             encoding="utf-8")]
+    if sys.stderr is not None:  # pythonw has no console
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="modeswitch")
+    p.add_argument("-v", "--verbose", action="store_true")
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("run")
+    sub.add_parser("editor")
+    sub.add_parser("next")
+    ap = sub.add_parser("apply")
+    ap.add_argument("name")
+    sub.add_parser("windows")
+    args = p.parse_args(argv)
+    _setup_logging(args.verbose)
+
+    if args.cmd == "editor":
+        from .editor import run_editor
+        run_editor()
+        return 0
+
+    winapi.set_dpi_aware()
+    if args.cmd == "windows":
+        for m in winapi.get_monitors():
+            print(f"{m.label}  device={m.device}  rect={m.rect}  work={m.work}")
+        for w in winapi.list_windows():
+            print(f"{w.exe:28} {w.rect.width}x{w.rect.height}@{w.rect.left},{w.rect.top}  {w.title}")
+        return 0
+
+    if args.cmd in ("next", "apply"):
+        from .switcher import Switcher
+        cfg = config.load()
+        modes = cfg["modes"]
+        if not modes:
+            print("no modes configured")
+            return 1
+        state = config.load_state()
+        cur = int(state.get("current", -1))
+        if args.cmd == "next":
+            idx = (cur + 1) % len(modes)
+        else:
+            names = [m["name"].lower() for m in modes]
+            if args.name.lower() not in names:
+                print(f"unknown mode {args.name!r}; have: {', '.join(m['name'] for m in modes)}")
+                return 1
+            idx = names.index(args.name.lower())
+        prev = modes[cur] if 0 <= cur < len(modes) else None
+        config.save_state({"current": idx})
+        Switcher(cfg).apply(modes[idx], prev)
+        return 0
+
+    from .daemon import ModeSwitchDaemon
+    guard = winapi.SingleInstance()
+    if guard.already_running:
+        logging.getLogger(__name__).info("ModeSwitch is already running")
+        return 0
+    ModeSwitchDaemon().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
