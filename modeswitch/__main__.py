@@ -62,7 +62,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
 
     if args.cmd in ("next", "apply"):
-        from .switcher import Switcher
+        from .switcher import OpenedWindow, Switcher
         cfg = config.load()
         modes = cfg["modes"]
         if not modes:
@@ -79,8 +79,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             idx = names.index(args.name.lower())
         prev = modes[cur] if 0 <= cur < len(modes) else None
+        prev_windows = [OpenedWindow.from_json(d) for d in state.get("opened", [])]
         config.save_state({"current": idx})
-        Switcher(cfg).apply(modes[idx], prev)
+        opened = Switcher(cfg).apply(modes[idx], prev, prev_windows)
+        config.save_state({"current": idx, "opened": [w.to_json() for w in opened]})
         return 0
 
     from .daemon import ModeSwitchDaemon

@@ -12,10 +12,14 @@ APP_NAME = "ModeSwitch"
 
 DND_CHOICES = {
     "unchanged": "Don't change",
-    "off": "Off (all notifications)",
-    "priority": "Priority only",
-    "alarms": "Alarms only (full do not disturb)",
+    "off": "Off - all notifications",
+    "priority": "On - only apps in my priority list (e.g. Discord)",
+    "alarms": "On - silence everything (alarms only)",
 }
+
+THEMES = {"system": "System default", "dark": "Dark", "light": "Light"}
+
+DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 APP_STATES = ("normal", "maximized", "minimized")
 
@@ -36,6 +40,7 @@ DEFAULT_APP = {
     "always_launch": False,  # launch a new instance even if a window is already open
     "focus": False,        # give this window keyboard focus at the end
     "wait_seconds": 0.0,   # extra pause after this app's window appears
+    "urls": [],            # websites to open (makes this a browser window)
 }
 
 DEFAULT_WALLPAPER = {
@@ -50,10 +55,18 @@ DEFAULT_MODE = {
     "dnd": "unchanged",           # see DND_CHOICES
     "wallpapers": [],
     "apps": [],
-    "close_apps_on_exit": False,  # close this mode's apps when switching away
+    "close_apps_on_exit": True,   # close the windows this mode opened when switching away
     "close_on_enter": [],         # exe names to close when entering this mode
     "commands": [],               # shell commands run when entering this mode
+    "webhooks": [],               # URLs requested when entering (Alexa via Voice Monkey, IFTTT...)
+    "auto": {                     # automatic switching
+        "times": [],              # [{"time": "09:00", "days": [0..6]}], 0 = Monday
+        "apps": [],               # switch here when one of these exe names starts
+        "return_on_close": True,  # ...and go back to the previous mode when it closes
+    },
 }
+
+DEFAULT_AUTO = DEFAULT_MODE["auto"]
 
 DEFAULT_CONFIG = {
     "version": 1,
@@ -62,7 +75,10 @@ DEFAULT_CONFIG = {
     "wallpaper_engine_path": "",  # auto-detected if empty
     "launch_timeout": 20,         # seconds to wait for each app's window
     "settle_seconds": 1.5,        # re-check positions after this long
-    "notify_on_switch": True,
+    "show_banner": True,          # slide-in bar showing the new mode's name
+    "banner_seconds": 2.0,
+    "theme": "system",            # system | dark | light
+    "quit_tray_apps": True,       # fully quit apps that hide in the tray when closed
     "grid": 12,                   # snapping grid used by the layout editor
     "modes": [],
 }
@@ -70,7 +86,7 @@ DEFAULT_CONFIG = {
 
 def _starter_modes() -> list[dict]:
     work = copy.deepcopy(DEFAULT_MODE)
-    work.update(name="Focus", dnd="alarms")
+    work.update(name="Focus", dnd="priority")
     chill = copy.deepcopy(DEFAULT_MODE)
     chill.update(name="Chill", dnd="off")
     return [work, chill]
@@ -122,6 +138,9 @@ def normalize_app(app: dict) -> dict:
         a["monitor_index"] = int(a["monitor_index"])
     except (TypeError, ValueError):
         a["monitor_index"] = 0
+    if isinstance(a["urls"], str):
+        a["urls"] = a["urls"].splitlines()
+    a["urls"] = [u.strip() for u in a["urls"] if str(u).strip()]
     if not a["name"]:
         a["name"] = ntpath.splitext(ntpath.basename(a["path"]))[0] or "App"
     return a
@@ -133,15 +152,35 @@ def normalize_mode(mode: dict) -> dict:
         m["dnd"] = "unchanged"
     m["apps"] = [normalize_app(a) for a in m.get("apps") or []]
     m["wallpapers"] = [_merge(DEFAULT_WALLPAPER, w) for w in m.get("wallpapers") or []]
-    for key in ("close_on_enter", "commands"):
+    m["auto"] = _merge(DEFAULT_AUTO, m.get("auto"))
+    m["auto"]["times"] = [t for t in m["auto"].get("times") or []
+                          if isinstance(t, dict) and _valid_time(t.get("time", ""))]
+    for t in m["auto"]["times"]:
+        t["days"] = sorted({int(d) for d in t.get("days", range(7)) if 0 <= int(d) <= 6})
+    if isinstance(m["auto"]["apps"], str):
+        m["auto"]["apps"] = m["auto"]["apps"].splitlines()
+    m["auto"]["apps"] = [a.strip() for a in m["auto"]["apps"] if str(a).strip()]
+    for key in ("close_on_enter", "commands", "webhooks"):
         if isinstance(m[key], str):
             m[key] = [line for line in m[key].splitlines()]
         m[key] = [s.strip() for s in m[key] if str(s).strip()]
     return m
 
 
+def _valid_time(text: str) -> bool:
+    try:
+        h, mnt = str(text).split(":")
+        return 0 <= int(h) <= 23 and 0 <= int(mnt) <= 59
+    except ValueError:
+        return False
+
+
 def normalize(cfg: dict) -> dict:
     c = _merge(DEFAULT_CONFIG, cfg)
+    if "notify_on_switch" in c:  # renamed in 0.2
+        c["show_banner"] = c.pop("notify_on_switch")
+    if c["theme"] not in THEMES:
+        c["theme"] = "system"
     c["modes"] = [normalize_mode(m) for m in c.get("modes") or []]
     return c
 

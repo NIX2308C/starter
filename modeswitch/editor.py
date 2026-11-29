@@ -9,11 +9,14 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import config, wallpaper, winapi
+from . import config, theme, wallpaper, winapi
+from .dialogs import InstalledAppPicker, ProgramPicker, TimeDialog, WebsitesDialog
 from .geometry import monitor_for_rect, rect_to_fraction
 from .hotkeys import normalize_hotkey
 from .layout_canvas import LayoutCanvas
-from .switcher import Switcher, window_matches
+from .switcher import OpenedWindow, Switcher, window_matches
+from .ui import ScrollText, fix_treeview_rows, init_scaling, px
+from . import ui
 
 log = logging.getLogger(__name__)
 
@@ -27,47 +30,12 @@ try:
 except ImportError:
     Image = ImageTk = None
 
-# Display scale (1.75 at 175%). Tk already scales fonts; pixel sizes go through px().
-SCALE = 1.0
-
-
-def px(n: float) -> int:
-    return int(round(n * SCALE))
-
-
-def init_scaling(root: tk.Misc) -> None:
-    global SCALE
-    try:
-        SCALE = max(1.0, root.winfo_fpixels("1i") / 96.0)
-    except tk.TclError:
-        SCALE = 1.0
-    style = ttk.Style(root)
-    style.configure("Treeview", rowheight=px(22))
-
-
 DND_LABELS = list(config.DND_CHOICES.values())
 DND_KEYS = list(config.DND_CHOICES.keys())
 STATE_LABELS = ["normal", "maximized", "minimized"]
 
 
 # ===================================================================== small helpers
-class ScrollText(ttk.Frame):
-    def __init__(self, master, height=5):
-        super().__init__(master)
-        self.text = tk.Text(self, height=height, wrap="none", undo=True, font=("Consolas", 10))
-        sb = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
-        self.text.configure(yscrollcommand=sb.set)
-        self.text.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-
-    def get_lines(self) -> list[str]:
-        return [ln.strip() for ln in self.text.get("1.0", "end").splitlines() if ln.strip()]
-
-    def set_lines(self, lines: list[str]) -> None:
-        self.text.delete("1.0", "end")
-        self.text.insert("1.0", "\n".join(lines))
-
-
 _TK_KEYS = {"prior": "page up", "next": "page down", "return": "enter", "escape": "esc",
             "caps_lock": "caps lock", "scroll_lock": "scroll lock", "num_lock": "num lock",
             "back_space": "backspace", "backspace": "backspace", "minus": "-", "equal": "=",
@@ -83,6 +51,7 @@ def record_hotkey(root: tk.Misc, callback) -> None:
     top.resizable(False, False)
     ttk.Label(top, text="Press the key combination now...\n(Esc to cancel)", padding=20,
               justify="center").pack()
+    theme.style_window(top)
     top.grab_set()
     top.focus_force()
 
@@ -168,6 +137,7 @@ class WindowPicker(tk.Toplevel):
         btns.pack(fill="x")
         ttk.Button(btns, text="Add selected", command=self.ok).pack(side="right")
         ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=6)
+        theme.style_window(self)
 
     def ok(self):
         picked = [self.windows[int(i)] for i in self.tree.selection()]
@@ -219,8 +189,9 @@ class WallpaperPicker(tk.Toplevel):
         ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=6)
         if not self.items:
             ttk.Label(btns, text="No wallpapers found - check the Wallpaper Engine path, or use "
-                                 "'Add file...' instead.", foreground="#c01c28").pack(side="left")
+                                 "'Add file...' instead.", style="Warn.TLabel").pack(side="left")
         self.fill()
+        theme.style_window(self)
 
     def fill(self):
         q = self.query.get().lower()
@@ -268,6 +239,8 @@ class Editor:
 
         root.title("ModeSwitch")
         init_scaling(root)
+        self.palette = theme.apply(root, self.cfg.get("theme", "system"))
+        fix_treeview_rows(root)
         # Fit the window to the screen (at 175% a fixed pixel size would be tiny or too big).
         w = min(px(1360), int(root.winfo_screenwidth() * 0.92))
         h = min(px(840), int(root.winfo_screenheight() * 0.88))
@@ -276,6 +249,7 @@ class Editor:
         self._build()
         self.refresh_modes()
         self.select_mode(self.mi)
+        theme.style_window(root)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind_all("<Control-s>", lambda e: self.save())
 
@@ -306,7 +280,7 @@ class Editor:
         ttk.Button(bar, text="Arrange open windows only", command=lambda: self.test_mode(False)).pack(side="left")
         ttk.Button(bar, text="Re-detect monitors", command=self.redetect).pack(side="left", padx=6)
         self.status_var = tk.StringVar(value=f"Config: {config.config_path()}")
-        ttk.Label(bar, textvariable=self.status_var, foreground="#666").pack(side="right")
+        ttk.Label(bar, textvariable=self.status_var, style="Muted.TLabel").pack(side="right")
 
         body = ttk.Frame(self.root)
         body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -365,10 +339,18 @@ class Editor:
                 self.we_var.set(found)
                 self._loading = False
                 self.cfg["wallpaper_engine_path"] = found
-        self.notify_var = tk.BooleanVar(value=self.cfg.get("notify_on_switch", True))
-        self.notify_var.trace_add("write", lambda *_: self._set_global("notify_on_switch", self.notify_var.get()))
-        ttk.Checkbutton(g, text="Notify when switching", variable=self.notify_var).grid(row=r, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(g, text="Theme").grid(row=r, column=0, sticky="w", pady=(6, 0))
+        self.theme_cb = ttk.Combobox(g, state="readonly", values=list(config.THEMES.values()), width=14)
+        self.theme_cb.current(list(config.THEMES).index(self.cfg.get("theme", "system")))
+        self.theme_cb.bind("<<ComboboxSelected>>", lambda e: self._on_theme_pick())
+        self.theme_cb.grid(row=r, column=1, columnspan=2, sticky="ew", pady=(6, 0))
         r += 1
+        for key, text in (("show_banner", "Show a banner when switching"),
+                          ("quit_tray_apps", "Fully quit apps that hide in the tray")):
+            var = tk.BooleanVar(value=bool(self.cfg.get(key, True)))
+            var.trace_add("write", lambda *_a, k=key, v=var: self._set_global(k, v.get()))
+            ttk.Checkbutton(g, text=text, variable=var).grid(row=r, column=0, columnspan=3, sticky="w")
+            r += 1
         self.autostart_var = tk.BooleanVar(value=winapi.get_autostart())
         ttk.Checkbutton(g, text="Start ModeSwitch with Windows", variable=self.autostart_var,
                         command=self.mark_dirty).grid(row=r, column=0, columnspan=3, sticky="w")
@@ -386,13 +368,16 @@ class Editor:
 
         nb = ttk.Notebook(right)
         nb.pack(fill="both", expand=True)
-        t1, t2, t3 = ttk.Frame(nb, padding=8), ttk.Frame(nb, padding=8), ttk.Frame(nb, padding=8)
+        t1, t2, t3, t4 = (ttk.Frame(nb, padding=8) for _ in range(4))
         nb.add(t1, text="  Apps & layout  ")
         nb.add(t2, text="  Wallpaper & Do Not Disturb  ")
-        nb.add(t3, text="  Extras  ")
+        nb.add(t3, text="  Auto-switch  ")
+        nb.add(t4, text="  Extras & Alexa  ")
+        self.notebook = nb
         self._build_apps_tab(t1)
         self._build_wallpaper_tab(t2)
-        self._build_extras_tab(t3)
+        self._build_auto_tab(t3)
+        self._build_extras_tab(t4)
 
     def _build_apps_tab(self, tab):
         side = ttk.Frame(tab, width=px(390))
@@ -405,7 +390,7 @@ class Editor:
         lf.pack(fill="both", expand=True)
         alf = ttk.Frame(lf)
         alf.pack(fill="both", expand=True)
-        self.apps_lb = tk.Listbox(alf, exportselection=False, height=7, activestyle="none")
+        self.apps_lb = tk.Listbox(alf, exportselection=False, height=5, activestyle="none")
         asb = ttk.Scrollbar(alf, orient="vertical", command=self.apps_lb.yview)
         self.apps_lb.configure(yscrollcommand=asb.set)
         self.apps_lb.pack(side="left", fill="both", expand=True)
@@ -413,8 +398,12 @@ class Editor:
         self.apps_lb.bind("<<ListboxSelect>>", lambda e: self._on_app_pick())
         row = ttk.Frame(lf)
         row.pack(fill="x", pady=(4, 0))
-        ttk.Button(row, text="Add program...", command=self.add_app_file).pack(side="left")
-        ttk.Button(row, text="Add open window...", command=self.add_app_window).pack(side="left", padx=4)
+        adds = (("Add installed app...", self.add_app_installed), ("Add websites...", self.add_websites),
+                ("Add open window...", self.add_app_window), ("Add program file...", self.add_app_file))
+        for n, (text, cmd) in enumerate(adds):
+            ttk.Button(row, text=text, command=cmd).grid(row=n // 2, column=n % 2, sticky="ew", padx=1, pady=1)
+        row.columnconfigure(0, weight=1)
+        row.columnconfigure(1, weight=1)
         row2 = ttk.Frame(lf)
         row2.pack(fill="x", pady=(4, 0))
         ttk.Button(row2, text="Remove", command=self.del_app).pack(side="left")
@@ -439,35 +428,44 @@ class Editor:
 
         entry("name", "Name", 0)
         entry("path", "Program", 1, browse=self.browse_app_path)
-        entry("args", "Arguments", 2)
-        entry("match_exe", "Window exe", 3)
-        entry("match_title", "Title contains", 4)
+        self.sites_var = tk.StringVar()
+        sites = ttk.Frame(f)
+        labeled(f, "Websites", 2, sites)
+        ttk.Label(sites, textvariable=self.sites_var).pack(side="left")
+        b = ttk.Button(sites, text="Edit...", command=self.edit_websites)
+        b.pack(side="right")
+        self.app_widgets.append(b)
+        entry("args", "Arguments", 3)
+        entry("match_exe", "Window exe", 4)
+        entry("match_title", "Title contains", 5)
 
-        self.mon_cb = labeled(f, "Monitor", 5, ttk.Combobox(f, state="readonly"))
+        self.mon_cb = labeled(f, "Monitor", 6, ttk.Combobox(f, state="readonly"))
         self.mon_cb.bind("<<ComboboxSelected>>", lambda e: self._on_monitor_pick())
-        self.state_cb = labeled(f, "Window", 6, ttk.Combobox(f, state="readonly", values=STATE_LABELS))
+        self.state_cb = labeled(f, "Window", 7, ttk.Combobox(f, state="readonly", values=STATE_LABELS))
         self.state_cb.bind("<<ComboboxSelected>>", lambda e: self._on_state_pick())
         self.app_widgets += [self.mon_cb, self.state_cb]
 
         pos = ttk.Frame(f)
-        pos.grid(row=7, column=0, columnspan=3, sticky="w", pady=2)
+        pos.grid(row=8, column=0, columnspan=3, sticky="w", pady=2)
         ttk.Label(pos, text="Position %").pack(side="left", padx=(0, 6))
         self.pos_vars = {}
         for k in ("x", "y", "w", "h"):
             ttk.Label(pos, text=k.upper()).pack(side="left")
             var = tk.StringVar()
             var.trace_add("write", lambda *_a, k=k: self._on_pos_edit(k))
-            sp = ttk.Spinbox(pos, from_=0, to=100, increment=1, width=4, textvariable=var)
+            sp = ttk.Spinbox(pos, from_=0, to=100, increment=1, width=5, textvariable=var)
             sp.pack(side="left", padx=(2, 4))
             self.pos_vars[k] = var
             self.app_widgets.append(sp)
 
         self.always_var = self._app_var("always_launch", tk.BooleanVar)
         self.focus_var = self._app_var("focus", tk.BooleanVar)
-        cb1 = ttk.Checkbutton(f, text="Always open a new window", variable=self.always_var)
-        cb1.grid(row=8, column=0, columnspan=3, sticky="w")
-        cb2 = ttk.Checkbutton(f, text="Focus this window when done", variable=self.focus_var)
-        cb2.grid(row=9, column=0, columnspan=3, sticky="w")
+        checks = ttk.Frame(f)
+        checks.grid(row=9, column=0, columnspan=3, sticky="w")
+        cb1 = ttk.Checkbutton(checks, text="Always open a new window", variable=self.always_var)
+        cb1.pack(side="left")
+        cb2 = ttk.Checkbutton(checks, text="Focus it at the end", variable=self.focus_var)
+        cb2.pack(side="left", padx=(10, 0))
         self.wait_var = self._app_var("wait_seconds")
         sp = ttk.Spinbox(f, from_=0, to=30, increment=0.5, textvariable=self.wait_var, width=6)
         labeled(f, "Pause after (s)", 10, sp, sticky="w")
@@ -476,23 +474,26 @@ class Editor:
         top = ttk.Frame(main)
         top.pack(fill="x")
         ttk.Label(top, text="Drag to move  ·  drag edges to resize  ·  Shift = no snapping  ·  "
-                            "double-click = maximize  ·  right-click = presets", foreground="#666").pack(side="left")
+                            "double-click = maximize  ·  right-click = presets", style="Muted.TLabel").pack(side="left")
         self.canvas = LayoutCanvas(main, on_select=self._on_canvas_select, on_change=self._on_canvas_change,
-                                   grid=int(self.cfg.get("grid", 12)), scale=SCALE)
+                                   grid=int(self.cfg.get("grid", 12)), scale=ui.SCALE)
         self.canvas.pack(fill="both", expand=True, pady=6)
         btm = ttk.Frame(main)
         btm.pack(fill="x")
         ttk.Button(btm, text="Copy positions from open windows", command=self.capture).pack(side="left")
-        ttk.Label(btm, text="  (arrange the real windows by hand, then press this)", foreground="#666").pack(side="left")
+        ttk.Label(btm, text="  (arrange the real windows by hand, then press this)", style="Muted.TLabel").pack(side="left")
 
     def _build_wallpaper_tab(self, tab):
         d = ttk.LabelFrame(tab, text="Do Not Disturb", padding=8)
         d.pack(fill="x")
-        self.dnd_cb = ttk.Combobox(d, state="readonly", values=DND_LABELS, width=40)
+        self.dnd_cb = ttk.Combobox(d, state="readonly", values=DND_LABELS, width=46)
         self.dnd_cb.pack(side="left")
         self.dnd_cb.bind("<<ComboboxSelected>>", lambda e: self._on_dnd_pick())
-        ttk.Label(d, text="  'Alarms only' silences everything; 'Priority only' lets your priority list through.",
-                  foreground="#666").pack(side="left")
+        ttk.Button(d, text="Choose which apps get through...", command=self.open_priority_settings
+                   ).pack(side="left", padx=8)
+        ttk.Label(tab, text="To let only Discord through: pick the 'priority list' option, press the button, and "
+                            "under 'Set priority notifications' add Discord.", style="Muted.TLabel",
+                  wraplength=px(900)).pack(anchor="w", pady=(4, 0))
 
         w = ttk.LabelFrame(tab, text="Wallpaper Engine", padding=8)
         w.pack(fill="both", expand=True, pady=(10, 0))
@@ -509,22 +510,138 @@ class Editor:
         ttk.Button(row, text="Change monitor...", command=self.edit_wallpaper_monitor).pack(side="left", padx=4)
         ttk.Button(row, text="Remove", command=self.del_wallpaper).pack(side="left")
         ttk.Label(w, text="Monitor numbers here are Wallpaper Engine's own (0 = its first monitor); they can "
-                          "differ from the numbers in the layout.", foreground="#666").pack(anchor="w", pady=(6, 0))
+                          "differ from the numbers in the layout.", style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
 
     def _build_extras_tab(self, tab):
         self.close_exit_var = self._mode_var("close_apps_on_exit", tk.BooleanVar)
-        ttk.Checkbutton(tab, text="When leaving this mode, close its apps (unless the next mode uses them too)",
-                        variable=self.close_exit_var).pack(anchor="w")
+        ttk.Checkbutton(tab, text="When leaving this mode, close the windows it opened (unless the next mode "
+                                  "uses the same app)", variable=self.close_exit_var).pack(anchor="w")
         ttk.Label(tab, text="Close these programs when entering this mode (one exe name per line, e.g. steam.exe):"
                   ).pack(anchor="w", pady=(12, 2))
         self.close_text = ScrollText(tab, height=5)
         self.close_text.pack(fill="x")
         ttk.Label(tab, text="Run these commands when entering this mode (one per line; e.g. "
                             "start https://music.youtube.com):").pack(anchor="w", pady=(12, 2))
-        self.cmd_text = ScrollText(tab, height=6)
+        self.cmd_text = ScrollText(tab, height=4)
         self.cmd_text.pack(fill="x")
-        for st, key in ((self.close_text, "close_on_enter"), (self.cmd_text, "commands")):
+        hook_row = ttk.Frame(tab)
+        hook_row.pack(fill="x", pady=(12, 2))
+        ttk.Label(hook_row, text="Web requests to send when entering this mode (one URL per line; "
+                                 "prefix with POST for a POST). Use these for Alexa, IFTTT, Home Assistant...").pack(side="left")
+        ttk.Button(hook_row, text="How to trigger Alexa", command=self.alexa_help).pack(side="right")
+        self.hook_text = ScrollText(tab, height=4)
+        self.hook_text.pack(fill="x")
+        for st, key in ((self.close_text, "close_on_enter"), (self.cmd_text, "commands"),
+                        (self.hook_text, "webhooks")):
             st.text.bind("<KeyRelease>", lambda e, st=st, key=key: self._on_text(st, key))
+
+    def _build_auto_tab(self, tab):
+        ttk.Label(tab, text="Switch to this mode automatically. Turn it off any time from the tray icon "
+                            "('Pause auto-switching').", style="Muted.TLabel").pack(anchor="w")
+        t = ttk.LabelFrame(tab, text="At these times", padding=8)
+        t.pack(fill="x", pady=(8, 0))
+        self.times_tree = ttk.Treeview(t, columns=("time", "days"), show="headings", height=4)
+        self.times_tree.heading("time", text="Time")
+        self.times_tree.heading("days", text="Days")
+        self.times_tree.column("time", width=px(90), stretch=False)
+        self.times_tree.pack(side="left", fill="x", expand=True)
+        tb = ttk.Frame(t)
+        tb.pack(side="left", fill="y", padx=(8, 0))
+        ttk.Button(tb, text="Add time...", command=self.add_time).pack(fill="x")
+        ttk.Button(tb, text="Remove", command=self.del_time).pack(fill="x", pady=4)
+
+        a = ttk.LabelFrame(tab, text="When one of these programs starts", padding=8)
+        a.pack(fill="both", expand=True, pady=(10, 0))
+        row = ttk.Frame(a)
+        row.pack(fill="x")
+        ttk.Label(row, text="One program per line, e.g. steam.exe or VALORANT-Win64-Shipping.exe").pack(side="left")
+        ttk.Button(row, text="Pick a running program...", command=self.pick_trigger_program).pack(side="right")
+        self.auto_apps_text = ScrollText(a, height=5)
+        self.auto_apps_text.pack(fill="both", expand=True, pady=(4, 0))
+        self.auto_apps_text.text.bind("<KeyRelease>", lambda e: self._on_auto_apps())
+        self.return_var = tk.BooleanVar(value=True)
+        self.return_var.trace_add("write", lambda *_: self._on_return_toggle())
+        ttk.Checkbutton(a, text="Go back to the previous mode when that program closes",
+                        variable=self.return_var).pack(anchor="w", pady=(6, 0))
+
+    # ---------------------------------------------------------------- auto-switch
+    def refresh_times(self):
+        self.times_tree.delete(*self.times_tree.get_children())
+        for i, t in enumerate(self.mode["auto"]["times"] if self.mode else []):
+            days = t["days"]
+            if days == list(range(7)):
+                label = "Every day"
+            elif days == list(range(5)):
+                label = "Weekdays"
+            elif days == [5, 6]:
+                label = "Weekends"
+            else:
+                label = ", ".join(config.DAYS[d] for d in days)
+            self.times_tree.insert("", "end", iid=str(i), values=(t["time"], label))
+
+    def add_time(self):
+        if not self.mode:
+            return
+
+        def done(entry):
+            self.mode["auto"]["times"].append(entry)
+            self.mode["auto"]["times"].sort(key=lambda t: t["time"])
+            self.mark_dirty()
+            self.refresh_times()
+        TimeDialog(self.root, done)
+
+    def del_time(self):
+        sel = self.times_tree.selection()
+        if sel and self.mode:
+            del self.mode["auto"]["times"][int(sel[0])]
+            self.mark_dirty()
+            self.refresh_times()
+
+    def pick_trigger_program(self):
+        if not self.mode:
+            return
+
+        def done(exes):
+            lines = self.auto_apps_text.get_lines()
+            lines += [e for e in exes if e.lower() not in {x.lower() for x in lines}]
+            self.auto_apps_text.set_lines(lines)
+            self._on_auto_apps()
+        ProgramPicker(self.root, done)
+
+    def _on_auto_apps(self):
+        if self.mode is not None and not self._loading:
+            self.mode["auto"]["apps"] = self.auto_apps_text.get_lines()
+            self.mark_dirty()
+
+    def _on_return_toggle(self):
+        if self.mode is not None and not self._loading:
+            self.mode["auto"]["return_on_close"] = bool(self.return_var.get())
+            self.mark_dirty()
+
+    # ---------------------------------------------------------------- misc actions
+    def _on_theme_pick(self):
+        key = list(config.THEMES)[self.theme_cb.current()]
+        self._set_global("theme", key)
+        self.palette = theme.apply(self.root, key)
+        fix_treeview_rows(self.root)
+
+    def open_priority_settings(self):
+        if sys.platform == "win32":
+            winapi.open_uri("ms-settings:notifications")
+        else:
+            messagebox.showinfo("Priority notifications", "Opens Windows Settings > Notifications.")
+
+    def alexa_help(self):
+        messagebox.showinfo("Trigger Alexa from a mode", (
+            "Alexa can't be controlled directly from a PC, but a free service called Voice Monkey "
+            "can start an Alexa routine from a web link:\n\n"
+            "1. Enable the 'Voice Monkey' skill in the Alexa app and sign in at voicemonkey.io.\n"
+            "2. Create a 'monkey' (a virtual device), e.g. 'gaming-mode'.\n"
+            "3. In the Alexa app, make a routine: When -> Smart Home -> that monkey; then add "
+            "what Alexa should do (lights, music, an announcement...).\n"
+            "4. In Voice Monkey's dashboard, copy the trigger URL for the monkey and paste it "
+            "into 'Web requests' here.\n\n"
+            "Any other web link works the same way (IFTTT webhooks, Home Assistant, etc.)."))
 
     # ---------------------------------------------------------------- variable plumbing
     def _global_var(self, key):
@@ -610,7 +727,11 @@ class Editor:
         self.dnd_cb.current(DND_KEYS.index(m["dnd"]))
         self.close_text.set_lines(m["close_on_enter"])
         self.cmd_text.set_lines(m["commands"])
+        self.hook_text.set_lines(m["webhooks"])
+        self.auto_apps_text.set_lines(m["auto"]["apps"])
+        self.return_var.set(bool(m["auto"]["return_on_close"]))
         self._loading = False
+        self.refresh_times()
         self.refresh_modes()
         self.refresh_wallpapers()
         self.refresh_apps()
@@ -655,6 +776,8 @@ class Editor:
         apps = self.mode["apps"] if self.mode else []
         for i, a in enumerate(apps):
             extra = "" if a["state"] == "normal" else f"  [{a['state']}]"
+            if a.get("urls"):
+                extra += f"  ({len(a['urls'])} sites)"
             self.apps_lb.insert("end", f" {i + 1}. {a['name']}{extra}")
             self.apps_lb.itemconfigure(i, foreground=config.PALETTE[i % len(config.PALETTE)])
         if 0 <= self.ai < len(apps):
@@ -681,6 +804,8 @@ class Editor:
         else:
             self.mon_cb.set("")
         self.state_cb.set(a["state"] if enabled else "")
+        n = len(a.get("urls") or [])
+        self.sites_var.set(f"{n} site{'s' if n != 1 else ''}" if n else "none (not a browser window)")
         for k, var in self.pos_vars.items():
             var.set(f"{a[k] * 100:.1f}".rstrip("0").rstrip(".") if enabled else "")
         self._loading = False
@@ -771,6 +896,30 @@ class Editor:
             messagebox.showinfo("One more step", "I couldn't tell which program this opens. Fill in "
                                 "'Window exe' (e.g. Spotify.exe) so ModeSwitch can find its window.\n\n"
                                 "Easiest way: open the app, then use 'Add open window...' instead.")
+
+    def add_app_installed(self):
+        if self.mode:
+            InstalledAppPicker(self.root, self._picked_installed)
+
+    def _picked_installed(self, picks):
+        self._add_apps([self._new_app(name=a.name, path=a.path, args=a.args, match_exe=a.match_exe,
+                                      match_title=a.match_title) for a in picks])
+
+    def add_websites(self):
+        if self.mode:
+            WebsitesDialog(self.root, lambda d: self._add_apps([self._new_app(**d)]))
+
+    def edit_websites(self):
+        app = self.app
+        if not app:
+            return
+
+        def done(d):
+            app.update(d)
+            self.mark_dirty()
+            self.refresh_apps()
+            self.load_app_form()
+        WebsitesDialog(self.root, done, app if app.get("urls") else None)
 
     def add_app_window(self):
         if self.mode:
@@ -971,8 +1120,12 @@ class Editor:
         def worker():
             try:
                 if launch_apps:
-                    Switcher(cfg).apply(mode)
-                    config.save_state({"current": self.mi})
+                    state = config.load_state()
+                    cur = int(state.get("current", -1))
+                    prev = cfg["modes"][cur] if 0 <= cur < len(cfg["modes"]) else None
+                    prev_windows = [OpenedWindow.from_json(d) for d in state.get("opened", [])]
+                    opened = Switcher(cfg).apply(mode, prev, prev_windows)
+                    config.save_state({"current": self.mi, "opened": [w.to_json() for w in opened]})
                 else:
                     Switcher(cfg).place_apps(mode, launch_apps=False)
                 msg = f"Applied '{mode['name']}'."
@@ -995,9 +1148,5 @@ class Editor:
 def run_editor() -> None:
     winapi.set_dpi_aware()
     root = tk.Tk()
-    try:
-        ttk.Style(root).theme_use("vista" if sys.platform == "win32" else "clam")
-    except tk.TclError:
-        pass
     Editor(root)
     root.mainloop()

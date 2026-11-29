@@ -355,6 +355,73 @@ if IS_WINDOWS:
         except Exception:
             return ("", "")
 
+    # ---------------------------------------------------------------- processes
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", wintypes.WCHAR * 260)]
+
+    _CreateToolhelp32Snapshot = _proto(kernel32, "CreateToolhelp32Snapshot", wintypes.HANDLE,
+                                       wintypes.DWORD, wintypes.DWORD)
+    _Process32FirstW = _proto(kernel32, "Process32FirstW", wintypes.BOOL, wintypes.HANDLE,
+                              ctypes.POINTER(PROCESSENTRY32W))
+    _Process32NextW = _proto(kernel32, "Process32NextW", wintypes.BOOL, wintypes.HANDLE,
+                             ctypes.POINTER(PROCESSENTRY32W))
+
+    def running_exes() -> set[str]:
+        """Lower-case names of every running process (cheap; no handles opened)."""
+        names: set[str] = set()
+        snap = _CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return names
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            ok = _Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                names.add(entry.szExeFile.lower())
+                ok = _Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            _CloseHandle(snap)
+        return names
+
+    def kill_exe(exe: str) -> None:
+        subprocess.run(["taskkill", "/F", "/T", "/IM", exe], capture_output=True,
+                       creationflags=CREATE_NO_WINDOW)
+
+    # ---------------------------------------------------------------- theming / overlay
+    def system_dark_mode() -> bool:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as k:
+                return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+        except OSError:
+            return False
+
+    _DwmSetWindowAttribute = _proto(dwmapi, "DwmSetWindowAttribute", ctypes.c_long, HWND,
+                                    wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+
+    def set_dark_titlebar(hwnd: int, dark: bool) -> None:
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new id, then pre-20H1 id)
+            if _DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+
+    _SetWindowLongW = _proto(user32, "SetWindowLongW", wintypes.LONG, HWND, ctypes.c_int, wintypes.LONG)
+
+    def make_overlay(hwnd: int) -> None:
+        """Topmost, click-through window that never takes focus or shows in the taskbar."""
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_LAYERED = 0x8, 0x20, 0x80000
+        WS_EX_NOACTIVATE = 0x08000000
+        ex = _GetWindowLongW(hwnd, GWL_EXSTYLE)
+        _SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED
+                        | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+
+    def open_uri(uri: str) -> None:
+        os.startfile(uri)
+
     class SingleInstance:
         def __init__(self, name: str = "Local\\ModeSwitchSingleInstance"):
             self.handle = kernel32.CreateMutexW(None, False, name)
@@ -421,6 +488,24 @@ else:  # ------------------------------------------------------------- developme
 
     def resolve_shortcut(lnk_path: str) -> tuple[str, str]:
         return ("", "")
+
+    def running_exes() -> set[str]:
+        return {w.exe.lower() for w in list_windows()}
+
+    def kill_exe(exe: str) -> None:
+        log.info("[fake] kill %s", exe)
+
+    def system_dark_mode() -> bool:
+        return False
+
+    def set_dark_titlebar(hwnd: int, dark: bool) -> None:
+        pass
+
+    def make_overlay(hwnd: int) -> None:
+        pass
+
+    def open_uri(uri: str) -> None:
+        log.info("[fake] open %s", uri)
 
     class SingleInstance:
         def __init__(self, name: str = ""):

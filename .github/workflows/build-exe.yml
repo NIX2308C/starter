@@ -1,0 +1,44 @@
+name: Build ModeSwitch.exe
+
+on:
+  push:
+    paths:
+      - "modeswitch/**"
+      - "packaging/**"
+      - "tests/**"
+      - "requirements.txt"
+      - ".github/workflows/build-exe.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Windows smoke test (monitors, windows, hotkey parsing)
+        run: |
+          python -m modeswitch windows
+          python -c "from modeswitch import winapi, catalog; print(sorted(winapi.running_exes())[:10]); print(catalog.list_browsers())"
+
+      - name: Build exe
+        run: |
+          python packaging/make_icon.py
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name ModeSwitch `
+            --icon packaging/ModeSwitch.ico --paths . --hidden-import pystray._win32 `
+            --collect-submodules modeswitch packaging/entry.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ModeSwitch-exe
+          path: dist/ModeSwitch.exe

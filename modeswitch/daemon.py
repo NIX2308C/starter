@@ -6,10 +6,13 @@ import os
 import subprocess
 import sys
 import threading
+from datetime import datetime
 
-from . import config
+from . import config, winapi
+from .autoswitch import AutoSwitcher
+from .banner import Banner
 from .hotkeys import HotkeyListener
-from .switcher import Switcher
+from .switcher import OpenedWindow, Switcher
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +34,9 @@ class ModeSwitchDaemon:
         self._mtime = self._config_mtime()
         self._stop = threading.Event()
         self.hotkeys = HotkeyListener(on_failed=self._hotkeys_failed)
+        self.auto = AutoSwitcher()
+        self.auto_paused = False
+        self.banner = Banner(lambda: self.cfg.get("theme", "system"))
 
     # ------------------------------------------------------------ mode switching
     @property
@@ -47,32 +53,54 @@ class ModeSwitchDaemon:
         start = self.current if self.current >= 0 else -1 if step > 0 else 0
         self.switch_to((start + step) % len(self.modes))
 
-    def switch_to(self, index: int) -> None:
-        threading.Thread(target=self._switch, args=(index,), daemon=True).start()
+    def switch_to(self, index: int, reason: str = "") -> None:
+        threading.Thread(target=self._switch, args=(index, reason), daemon=True).start()
 
-    def _switch(self, index: int) -> None:
+    def _switch(self, index: int, reason: str = "") -> None:
         if not self.busy.acquire(blocking=False):
-            log.info("already switching; ignoring hotkey")
+            log.info("already switching; ignoring")
             return
         try:
             self._reload_if_changed()
+            self.state = config.load_state()  # the editor / command line may have changed it
             if not 0 <= index < len(self.modes):
                 return
             prev = self.modes[self.current] if 0 <= self.current < len(self.modes) else None
+            prev_windows = [OpenedWindow.from_json(d) for d in self.state.get("opened", [])]
             mode = self.modes[index]
             self.state["current"] = index
             config.save_state(self.state)
             self._refresh_icon()
-            if self.cfg.get("notify_on_switch") and self.icon is not None and mode.get("dnd") != "alarms":
-                try:
-                    self.icon.notify(f"Switching to {mode['name']}", "ModeSwitch")
-                except Exception:
-                    pass
-            Switcher(self.cfg).apply(mode, prev)
+            if self.cfg.get("show_banner", True):
+                sub = f"Mode {index + 1} of {len(self.modes)}"
+                if reason:
+                    sub += f"  \u00b7  {reason}"
+                self.banner.show(mode["name"], sub, PALETTE[index % len(PALETTE)],
+                                 float(self.cfg.get("banner_seconds", 2.0)))
+            if reason:
+                log.info("auto-switch: %s", reason)
+            opened = Switcher(self.cfg).apply(mode, prev, prev_windows)
+            self.state["opened"] = [w.to_json() for w in opened]
+            config.save_state(self.state)
         except Exception:
             log.exception("mode switch failed")
         finally:
+            self.auto.resync(winapi.running_exes(), datetime.now())
             self.busy.release()
+
+    # ------------------------------------------------------------ auto-switching
+    def _auto_loop(self) -> None:
+        while not self._stop.wait(3.0):
+            if self.auto_paused or self.busy.locked():
+                continue
+            try:
+                if not any(m["auto"]["times"] or m["auto"]["apps"] for m in self.modes):
+                    continue
+                hit = self.auto.check(self.modes, self.current, winapi.running_exes(), datetime.now())
+                if hit:
+                    self.switch_to(*hit)
+            except Exception:
+                log.exception("auto-switch check failed")
 
     # ------------------------------------------------------------ config reload
     def _config_mtime(self) -> float:
@@ -156,10 +184,16 @@ class ModeSwitchDaemon:
             pystray.Menu.SEPARATOR,
             *list(mode_items()),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Pause auto-switching", lambda *_: self._toggle_auto(),
+                             checked=lambda _item: self.auto_paused),
             pystray.MenuItem("Open editor...", lambda *_: open_editor()),
             pystray.MenuItem("Open log", lambda *_: _open_path(config.log_path())),
             pystray.MenuItem("Quit", lambda icon, _item: self.quit()),
         )
+
+    def _toggle_auto(self) -> None:
+        self.auto_paused = not self.auto_paused
+        self._refresh_icon()
 
     def quit(self) -> None:
         self._stop.set()
@@ -171,6 +205,7 @@ class ModeSwitchDaemon:
         self.hotkeys.start()
         self.register_hotkeys()
         threading.Thread(target=self._watch_config, daemon=True).start()
+        threading.Thread(target=self._auto_loop, daemon=True).start()
         log.info("ModeSwitch running; config at %s", config.config_path())
         if pystray is None:
             log.warning("pystray/Pillow missing - running without a tray icon (Ctrl+C to quit)")
@@ -199,11 +234,19 @@ def _project_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+FROZEN = getattr(sys, "frozen", False)  # running as the single ModeSwitch.exe
+
+
 def open_editor() -> None:
-    subprocess.Popen([_python_gui_exe(), "-m", "modeswitch", "editor"], cwd=_project_root())
+    if FROZEN:
+        subprocess.Popen([sys.executable, "editor"])
+    else:
+        subprocess.Popen([_python_gui_exe(), "-m", "modeswitch", "editor"], cwd=_project_root())
 
 
 def autostart_command() -> str:
+    if FROZEN:
+        return f'"{sys.executable}"'
     return f'"{_python_gui_exe()}" "{os.path.join(_project_root(), "ModeSwitch.pyw")}"'
 
 
