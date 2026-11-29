@@ -6,11 +6,14 @@ from unittest import mock
 os.environ.setdefault("MODESWITCH_HOME", tempfile.mkdtemp())
 
 from modeswitch import config, switcher  # noqa: E402
-from modeswitch.geometry import Rect  # noqa: E402
+from modeswitch.geometry import Monitor, Rect  # noqa: E402
 from modeswitch.switcher import OpenedWindow, Switcher, summarize_names  # noqa: E402
 from modeswitch.winapi import WindowInfo  # noqa: E402
 
 CFG = {"settle_seconds": 0, "quit_tray_apps": False}
+# Fixed monitors, so the tests don't depend on the machine they run on.
+MONITORS = [Monitor(0, r"\\.\DISPLAY2", Rect(-1920, 180, 0, 1260), Rect(-1920, 180, 0, 1212)),
+            Monitor(1, r"\\.\DISPLAY1", Rect(0, 0, 2560, 1440), Rect(0, 0, 2560, 1392), True)]
 CHROME = WindowInfo(101, "Inbox - Chrome", "chrome.exe", r"C:\c\chrome.exe", 1, Rect(0, 0, 1280, 1392), False, False)
 DISCORD = WindowInfo(103, "Discord", "Discord.exe", r"C:\d\Discord.exe", 3, Rect(-1920, 180, 0, 1212), False, False)
 
@@ -25,6 +28,7 @@ class FlowTests(unittest.TestCase):
         self.hooks = []
         self.cmds = []
         patches = [
+            mock.patch.object(switcher.winapi, "get_monitors", return_value=MONITORS),
             mock.patch.object(switcher.winapi, "list_windows", return_value=[CHROME, DISCORD]),
             mock.patch.object(switcher.winapi, "place_window",
                               side_effect=lambda h, r, st="normal": self.placed.__setitem__(h, (r, st))),
