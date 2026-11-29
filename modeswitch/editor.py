@@ -1146,7 +1146,12 @@ class Editor:
             return False
         self.dirty = False
         self.root.title("ModeSwitch")
-        self.status("Saved. The running ModeSwitch picks up changes automatically.")
+        if sys.platform == "win32" and not winapi.background_app_running():
+            from .daemon import start_background_app
+            start_background_app()
+            self.status("Saved, and started ModeSwitch in the background (see the tray).")
+        else:
+            self.status("Saved. The running ModeSwitch picks up changes automatically.")
         return True
 
     def test_mode(self, launch_apps: bool = True):

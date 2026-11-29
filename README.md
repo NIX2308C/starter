@@ -17,15 +17,23 @@ closed Discord · DND on*, and hides 2 seconds later.
 
 ![editor](docs/editor.png)
 
-## Setup (Windows 10/11)
+## Install (Windows 10/11)
 
-**Easiest:** download `ModeSwitch.exe` from the repository's GitHub *Actions* tab: open the
-latest "Build ModeSwitch.exe" run and download *ModeSwitch-exe*. Double-click it, then use
-the tray icon's *Open editor...*.
+1. Open the repository's **Actions** tab on GitHub, click the latest **Build ModeSwitch.exe**
+   run, and download **ModeSwitchSetup** from the *Artifacts* section (you'll get a zip).
+2. Unzip it and run **ModeSwitchSetup.exe**. It installs just for you (no admin needed).
+   You can tick *Start ModeSwitch when I sign in* and *Create a desktop shortcut*.
+   Windows may warn "Windows protected your PC" because the installer isn't signed:
+   click **More info -> Run anyway**.
+3. At the end, leave *Open the settings* ticked and set up your modes.
 
-**From source:** install Python 3.10+ (tick "Add python.exe to PATH"), then run
-`install.bat`, then `editor.bat` to set up your modes, then `start.bat`.
-`build_exe.bat` builds the .exe yourself.
+After that you'll have **ModeSwitch** and **ModeSwitch Settings** in the Start menu.
+ModeSwitch runs in the tray; launching it again opens the settings. Uninstall it from
+**Settings -> Apps -> Installed apps** like any other app. Your modes are kept in
+`%APPDATA%\ModeSwitch` in case you reinstall.
+
+**From source instead:** install Python 3.10+, then run `install.bat`, then `editor.bat`,
+then `start.bat`. `build_exe.bat` builds the .exe yourself.
 
 | Hotkey | Does |
 |---|---|

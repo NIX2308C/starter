@@ -422,10 +422,24 @@ if IS_WINDOWS:
     def open_uri(uri: str) -> None:
         os.startfile(uri)
 
+    _MUTEX_NAME = "Local\\ModeSwitchSingleInstance"
+    _CreateMutexW = _proto(kernel32, "CreateMutexW", wintypes.HANDLE, ctypes.c_void_p,
+                           wintypes.BOOL, wintypes.LPCWSTR)
+    _OpenMutexW = _proto(kernel32, "OpenMutexW", wintypes.HANDLE, wintypes.DWORD,
+                         wintypes.BOOL, wintypes.LPCWSTR)
+
     class SingleInstance:
-        def __init__(self, name: str = "Local\\ModeSwitchSingleInstance"):
-            self.handle = kernel32.CreateMutexW(None, False, name)
+        def __init__(self, name: str = _MUTEX_NAME):
+            self.handle = _CreateMutexW(None, False, name)
             self.already_running = ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+
+    def background_app_running() -> bool:
+        """True if the tray app (which holds the single-instance mutex) is running."""
+        h = _OpenMutexW(0x00100000, False, _MUTEX_NAME)  # SYNCHRONIZE
+        if h:
+            _CloseHandle(h)
+            return True
+        return False
 
 else:  # ------------------------------------------------------------- development fakes
     _FAKE_MONITORS = [
@@ -510,3 +524,6 @@ else:  # ------------------------------------------------------------- developme
     class SingleInstance:
         def __init__(self, name: str = ""):
             self.already_running = False
+
+    def background_app_running() -> bool:
+        return True

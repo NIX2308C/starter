@@ -269,6 +269,14 @@ def open_editor() -> None:
         subprocess.Popen([_python_gui_exe(), "-m", "modeswitch", "editor"], cwd=_project_root())
 
 
+def start_background_app() -> None:
+    if FROZEN:
+        subprocess.Popen([sys.executable])
+    else:
+        subprocess.Popen([_python_gui_exe(), os.path.join(_project_root(), "ModeSwitch.pyw")],
+                         cwd=_project_root())
+
+
 def autostart_command() -> str:
     if FROZEN:
         return f'"{sys.executable}"'

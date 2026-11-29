@@ -38,6 +38,32 @@ jobs:
             --icon packaging/ModeSwitch.ico --paths . --hidden-import pystray._win32 `
             --collect-submodules modeswitch packaging/entry.py
 
+      - name: Build installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          $version = python -c "import modeswitch; print(modeswitch.__version__)"
+          & $iscc "/DAppVersion=$version" packaging\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Test the installer (silent install, check files and shortcuts, uninstall)
+        run: |
+          Start-Process dist\ModeSwitchSetup.exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=autostart" -Wait
+          $app = "$env:LOCALAPPDATA\Programs\ModeSwitch"
+          if (!(Test-Path "$app\ModeSwitch.exe")) { throw "exe not installed" }
+          if (!(Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\ModeSwitch Settings.lnk")) { throw "no Start menu shortcut" }
+          Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name ModeSwitch
+          Start-Process "$app\unins000.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES" -Wait
+          Start-Sleep -Seconds 2
+          if (Test-Path "$app\ModeSwitch.exe") { throw "uninstall left the exe behind" }
+          if ((Get-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run).ModeSwitch) { throw "autostart not removed" }
+          "install / uninstall OK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ModeSwitchSetup
+          path: dist/ModeSwitchSetup.exe
+
       - uses: actions/upload-artifact@v4
         with:
           name: ModeSwitch-exe

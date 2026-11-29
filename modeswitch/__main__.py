@@ -89,7 +89,10 @@ def main(argv: list[str] | None = None) -> int:
     from .daemon import ModeSwitchDaemon
     guard = winapi.SingleInstance()
     if guard.already_running:
-        logging.getLogger(__name__).info("ModeSwitch is already running")
+        # Launching it again (Start menu, desktop shortcut) opens the settings instead.
+        logging.getLogger(__name__).info("ModeSwitch is already running; opening the editor")
+        from .daemon import open_editor
+        open_editor()
         return 0
     ModeSwitchDaemon().run()
     return 0
