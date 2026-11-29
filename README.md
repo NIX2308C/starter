@@ -18,12 +18,14 @@ Window positions are set in a GUI: drag and resize the app boxes on a picture of
 2. Double-click **`install.bat`**. It installs `keyboard`, `pystray` and `Pillow`.
 3. Double-click **`editor.bat`** and set up your modes, then press **Save**.
 4. Double-click **`start.bat`**. A coloured circle shows up in the system tray.
-   Press **Ctrl+Alt+M** (you can change it) to go to the next mode.
+   Press **Ctrl+Alt+Shift+D** for the next mode and **Ctrl+Alt+Shift+A** for the
+   previous one (you can change both).
    Tick **"Start ModeSwitch with Windows"** in the editor to have it start at login.
 
 ## Using the editor
 
-- **Modes** (left): the hotkey goes through them top to bottom, then back to the first.
+- **Modes** (left): make as many as you like. D goes down the list and wraps to the top;
+  A goes up.
   Each mode can also have its own "jump straight here" hotkey.
 - **Apps & layout**:
   - *Add open window...* is the easiest way to add an app. It copies the program, how to
@@ -49,10 +51,16 @@ The running tray app reloads your settings as soon as you save. No restart neede
 - **Window exe** is how ModeSwitch finds an app's window (e.g. `Discord.exe`).
   **Title contains** narrows it down, e.g. two Chrome windows told apart by title.
   Microsoft Store apps need *Title contains*.
-- Apps running **as administrator** can't be moved, and hotkeys don't work while one is
-  focused, unless ModeSwitch also runs as administrator.
+- Hotkeys use Windows' own hotkey system. The keypress isn't passed on to the app you're
+  in, and it works in games and admin apps. If another program already uses the same
+  combo, the tray shows a warning.
+- Apps running **as administrator** can't be moved unless ModeSwitch also runs as
+  administrator.
+- High-DPI screens (e.g. 175% scaling) are supported. Positions are stored as fractions of
+  each monitor, so they survive resolution and scaling changes.
 - Do Not Disturb uses the same internal switch as the Quick Settings toggle. Windows has
-  no official API for it, so it could stop working after a Windows update.
+  no official API for it, so it could stop working after a Windows update. Test it on
+  its own with `python -m modeswitch dnd alarms` (and `dnd off`).
 - Wallpaper Engine numbers monitors its own way. If a wallpaper lands on the wrong screen,
   change its monitor number.
 - Config: `%APPDATA%\ModeSwitch\config.json`. Log: `%APPDATA%\ModeSwitch\modeswitch.log`
@@ -66,6 +74,7 @@ python -m modeswitch editor
 python -m modeswitch next       # switch once, e.g. from a Stream Deck button
 python -m modeswitch apply Focus
 python -m modeswitch windows    # list monitors and open windows (for troubleshooting)
+python -m modeswitch dnd alarms # test Do Not Disturb (alarms | priority | off)
 ```
 
 Tests: `python -m unittest discover -s tests`

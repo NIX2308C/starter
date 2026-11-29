@@ -8,16 +8,12 @@ import sys
 import threading
 
 from . import config
+from .hotkeys import HotkeyListener
 from .switcher import Switcher
 
 log = logging.getLogger(__name__)
 
 PALETTE = config.PALETTE
-
-try:
-    import keyboard  # global hotkeys
-except ImportError:  # pragma: no cover
-    keyboard = None
 
 try:
     import pystray
@@ -34,6 +30,7 @@ class ModeSwitchDaemon:
         self.icon = None
         self._mtime = self._config_mtime()
         self._stop = threading.Event()
+        self.hotkeys = HotkeyListener(on_failed=self._hotkeys_failed)
 
     # ------------------------------------------------------------ mode switching
     @property
@@ -105,25 +102,20 @@ class ModeSwitchDaemon:
 
     # ------------------------------------------------------------ hotkeys
     def register_hotkeys(self) -> None:
-        if keyboard is None:
-            log.error("the 'keyboard' package is not installed - hotkeys disabled")
-            return
-        try:
-            keyboard.unhook_all_hotkeys()
-        except Exception:
-            pass
         bindings = [(self.cfg.get("hotkey"), lambda: self.next_mode(1)),
                     (self.cfg.get("previous_hotkey"), lambda: self.next_mode(-1))]
         for i, mode in enumerate(self.modes):
             bindings.append((mode.get("hotkey"), lambda i=i: self.switch_to(i)))
-        for combo, fn in bindings:
-            if not combo:
-                continue
+        self.hotkeys.set_bindings(bindings)
+
+    def _hotkeys_failed(self, combos: list[str]) -> None:
+        msg = "Couldn't use hotkey: " + ", ".join(combos) + ". Another app may already use it."
+        log.error(msg)
+        if self.icon is not None:
             try:
-                keyboard.add_hotkey(combo, fn, suppress=False, trigger_on_release=False)
-                log.info("hotkey registered: %s", combo)
+                self.icon.notify(msg, "ModeSwitch")
             except Exception:
-                log.exception("invalid hotkey %r", combo)
+                pass
 
     # ------------------------------------------------------------ tray icon
     def _icon_image(self):
@@ -176,6 +168,7 @@ class ModeSwitchDaemon:
 
     # ------------------------------------------------------------ main loop
     def run(self) -> None:
+        self.hotkeys.start()
         self.register_hotkeys()
         threading.Thread(target=self._watch_config, daemon=True).start()
         log.info("ModeSwitch running; config at %s", config.config_path())

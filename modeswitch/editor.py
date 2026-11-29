@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from . import config, wallpaper, winapi
 from .geometry import monitor_for_rect, rect_to_fraction
+from .hotkeys import normalize_hotkey
 from .layout_canvas import LayoutCanvas
 from .switcher import Switcher, window_matches
 
@@ -25,6 +26,24 @@ try:
     from PIL import Image, ImageTk
 except ImportError:
     Image = ImageTk = None
+
+# Display scale (1.75 at 175%). Tk already scales fonts; pixel sizes go through px().
+SCALE = 1.0
+
+
+def px(n: float) -> int:
+    return int(round(n * SCALE))
+
+
+def init_scaling(root: tk.Misc) -> None:
+    global SCALE
+    try:
+        SCALE = max(1.0, root.winfo_fpixels("1i") / 96.0)
+    except tk.TclError:
+        SCALE = 1.0
+    style = ttk.Style(root)
+    style.configure("Treeview", rowheight=px(22))
+
 
 DND_LABELS = list(config.DND_CHOICES.values())
 DND_KEYS = list(config.DND_CHOICES.keys())
@@ -68,6 +87,10 @@ def record_hotkey(root: tk.Misc, callback) -> None:
     top.focus_force()
 
     def done(combo):
+        try:
+            combo = normalize_hotkey(combo) if combo else combo
+        except ValueError:
+            pass
         try:
             top.grab_release()
             top.destroy()
@@ -121,7 +144,7 @@ class WindowPicker(tk.Toplevel):
     def __init__(self, master, on_pick):
         super().__init__(master)
         self.title("Add from an open window")
-        self.geometry("720x420")
+        self.geometry(f"{px(720)}x{px(420)}")
         self.transient(master)
         self.on_pick = on_pick
         ttk.Label(self, text="Pick a window that is open right now. Its program, and its current "
@@ -131,8 +154,8 @@ class WindowPicker(tk.Toplevel):
         self.tree = ttk.Treeview(frame, columns=("title", "exe"), show="headings", selectmode="extended")
         self.tree.heading("title", text="Window title")
         self.tree.heading("exe", text="Program")
-        self.tree.column("title", width=480)
-        self.tree.column("exe", width=180)
+        self.tree.column("title", width=px(480))
+        self.tree.column("exe", width=px(180))
         sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -159,7 +182,7 @@ class WallpaperPicker(tk.Toplevel):
     def __init__(self, master, we_exe: str, monitors, on_pick):
         super().__init__(master)
         self.title("Choose a wallpaper")
-        self.geometry("780x480")
+        self.geometry(f"{px(780)}x{px(480)}")
         self.transient(master)
         self.on_pick = on_pick
         self.items = wallpaper.list_wallpapers(we_exe)
@@ -216,7 +239,7 @@ class WallpaperPicker(tk.Toplevel):
             try:
                 if Image is not None:
                     img = Image.open(it.preview)
-                    img.thumbnail((300, 300))
+                    img.thumbnail((px(300), px(300)))
                     self._photo = ImageTk.PhotoImage(img)
                 elif it.preview.lower().endswith((".png", ".gif")):
                     self._photo = tk.PhotoImage(file=it.preview)
@@ -244,8 +267,12 @@ class Editor:
         self.dirty = False
 
         root.title("ModeSwitch")
-        root.geometry("1360x840")
-        root.minsize(1100, 680)
+        init_scaling(root)
+        # Fit the window to the screen (at 175% a fixed pixel size would be tiny or too big).
+        w = min(px(1360), int(root.winfo_screenwidth() * 0.92))
+        h = min(px(840), int(root.winfo_screenheight() * 0.88))
+        root.geometry(f"{w}x{h}")
+        root.minsize(min(px(1100), w), min(px(660), h))
         self._build()
         self.refresh_modes()
         self.select_mode(self.mi)
@@ -283,7 +310,7 @@ class Editor:
 
         body = ttk.Frame(self.root)
         body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        left = ttk.Frame(body, width=280)
+        left = ttk.Frame(body, width=px(280))
         left.pack(side="left", fill="y")
         left.pack_propagate(False)
         right = ttk.Frame(body)
@@ -294,9 +321,14 @@ class Editor:
     def _build_left(self, left):
         modes = ttk.LabelFrame(left, text="Modes (hotkey cycles top to bottom)", padding=8)
         modes.pack(fill="both", expand=True)
-        self.modes_lb = tk.Listbox(modes, exportselection=False, height=8, activestyle="none",
+        lbf = ttk.Frame(modes)
+        lbf.pack(fill="both", expand=True)
+        self.modes_lb = tk.Listbox(lbf, exportselection=False, height=8, activestyle="none",
                                    font=("Segoe UI", 11))
-        self.modes_lb.pack(fill="both", expand=True)
+        msb = ttk.Scrollbar(lbf, orient="vertical", command=self.modes_lb.yview)
+        self.modes_lb.configure(yscrollcommand=msb.set)
+        self.modes_lb.pack(side="left", fill="both", expand=True)
+        msb.pack(side="right", fill="y")
         self.modes_lb.bind("<<ListboxSelect>>", lambda e: self._on_mode_pick())
         row = ttk.Frame(modes)
         row.pack(fill="x", pady=(6, 0))
@@ -363,7 +395,7 @@ class Editor:
         self._build_extras_tab(t3)
 
     def _build_apps_tab(self, tab):
-        side = ttk.Frame(tab, width=390)
+        side = ttk.Frame(tab, width=px(390))
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
         main = ttk.Frame(tab)
@@ -371,8 +403,13 @@ class Editor:
 
         lf = ttk.LabelFrame(side, text="Apps (opened in this order)", padding=6)
         lf.pack(fill="both", expand=True)
-        self.apps_lb = tk.Listbox(lf, exportselection=False, height=7, activestyle="none")
-        self.apps_lb.pack(fill="both", expand=True)
+        alf = ttk.Frame(lf)
+        alf.pack(fill="both", expand=True)
+        self.apps_lb = tk.Listbox(alf, exportselection=False, height=7, activestyle="none")
+        asb = ttk.Scrollbar(alf, orient="vertical", command=self.apps_lb.yview)
+        self.apps_lb.configure(yscrollcommand=asb.set)
+        self.apps_lb.pack(side="left", fill="both", expand=True)
+        asb.pack(side="right", fill="y")
         self.apps_lb.bind("<<ListboxSelect>>", lambda e: self._on_app_pick())
         row = ttk.Frame(lf)
         row.pack(fill="x", pady=(4, 0))
@@ -441,7 +478,7 @@ class Editor:
         ttk.Label(top, text="Drag to move  ·  drag edges to resize  ·  Shift = no snapping  ·  "
                             "double-click = maximize  ·  right-click = presets", foreground="#666").pack(side="left")
         self.canvas = LayoutCanvas(main, on_select=self._on_canvas_select, on_change=self._on_canvas_change,
-                                   grid=int(self.cfg.get("grid", 12)))
+                                   grid=int(self.cfg.get("grid", 12)), scale=SCALE)
         self.canvas.pack(fill="both", expand=True, pady=6)
         btm = ttk.Frame(main)
         btm.pack(fill="x")
@@ -462,7 +499,7 @@ class Editor:
         self.wp_tree = ttk.Treeview(w, columns=("monitor", "type", "value"), show="headings", height=8)
         for col, text, width in (("monitor", "Monitor", 170), ("type", "Type", 90), ("value", "Wallpaper / playlist", 640)):
             self.wp_tree.heading(col, text=text)
-            self.wp_tree.column(col, width=width, stretch=col == "value")
+            self.wp_tree.column(col, width=px(width), stretch=col == "value")
         self.wp_tree.pack(fill="both", expand=True)
         row = ttk.Frame(w)
         row.pack(fill="x", pady=(6, 0))
@@ -555,6 +592,7 @@ class Editor:
             self.modes_lb.itemconfigure(i, foreground=config.PALETTE[i % len(config.PALETTE)])
         if 0 <= sel < len(self.cfg["modes"]):
             self.modes_lb.selection_set(sel)
+            self.modes_lb.see(sel)
 
     def _on_mode_pick(self):
         sel = self.modes_lb.curselection()
@@ -889,7 +927,28 @@ class Editor:
         self.load_app_form()
         self.status(f"Found {len(self.monitors)} monitor(s).")
 
+    def hotkey_problems(self) -> list[str]:
+        problems, seen = [], {}
+        named = [("Next mode", self.cfg.get("hotkey", "")), ("Previous mode", self.cfg.get("previous_hotkey", ""))]
+        named += [(f"Mode '{m['name']}'", m.get("hotkey", "")) for m in self.cfg["modes"]]
+        for who, combo in named:
+            if not combo.strip():
+                continue
+            try:
+                key = normalize_hotkey(combo)
+            except ValueError as e:
+                problems.append(f"{who}: {e}")
+                continue
+            if key in seen:
+                problems.append(f"{who} and {seen[key]} both use {key}")
+            seen[key] = who
+        return problems
+
     def save(self) -> bool:
+        problems = self.hotkey_problems()
+        if problems:
+            messagebox.showerror("Hotkey problem", "Fix these before saving:\n\n" + "\n".join(problems))
+            return False
         try:
             config.save(self.cfg)
             if sys.platform == "win32":

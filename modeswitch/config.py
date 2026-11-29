@@ -57,8 +57,8 @@ DEFAULT_MODE = {
 
 DEFAULT_CONFIG = {
     "version": 1,
-    "hotkey": "ctrl+alt+m",       # cycles to the next mode
-    "previous_hotkey": "",        # optional: cycles backwards
+    "hotkey": "ctrl+alt+shift+d",          # next mode
+    "previous_hotkey": "ctrl+alt+shift+a", # previous mode
     "wallpaper_engine_path": "",  # auto-detected if empty
     "launch_timeout": 20,         # seconds to wait for each app's window
     "settle_seconds": 1.5,        # re-check positions after this long

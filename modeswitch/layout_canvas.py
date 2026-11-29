@@ -24,8 +24,12 @@ CURSORS = {"": "fleur", "l": "sb_h_double_arrow", "r": "sb_h_double_arrow",
 
 
 class LayoutCanvas(tk.Canvas):
-    def __init__(self, master, on_select, on_change, grid: int = 12):
-        super().__init__(master, bg=BG, highlightthickness=0, width=640, height=400)
+    def __init__(self, master, on_select, on_change, grid: int = 12, scale: float = 1.0):
+        self.ui = scale  # display scaling (1.75 at 175%) for handles, line widths, etc.
+        super().__init__(master, bg=BG, highlightthickness=0, width=int(640 * scale),
+                         height=int(400 * scale))
+        self.edge = EDGE * scale
+        self.snap_px = SNAP_PX * scale
         self.on_select = on_select    # callback(index)
         self.on_change = on_change    # callback(index) after the app dict was modified
         self.grid = grid
@@ -73,20 +77,20 @@ class LayoutCanvas(tk.Canvas):
             return
         W, H = max(self.winfo_width(), 50), max(self.winfo_height(), 50)
         self.bbox = bounding_box([m.rect for m in self.monitors])
-        pad = 20
+        pad = 20 * self.ui
         self.scale = min((W - 2 * pad) / self.bbox.width, (H - 2 * pad) / self.bbox.height)
         self.ox = (W - self.bbox.width * self.scale) / 2
         self.oy = (H - self.bbox.height * self.scale) / 2
 
         for m in self.monitors:
             x1, y1, x2, y2 = self.canvas_rect(m.rect)
-            self.create_rectangle(x1, y1, x2, y2, fill=MON_FILL, outline=MON_OUTLINE, width=2)
+            self.create_rectangle(x1, y1, x2, y2, fill=MON_FILL, outline=MON_OUTLINE, width=2 * self.ui)
             wx1, wy1, wx2, wy2 = self.canvas_rect(m.work)
             self.create_rectangle(wx1, wy1, wx2, wy2, fill=MON_WORK, outline="")
             size = max(10, int(min(x2 - x1, y2 - y1) / 2.5))
             self.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=str(m.index + 1),
                              fill=MON_NUMBER, font=("Segoe UI", -size, "bold"))
-            self.create_text(x1 + 6, y2 - 4, anchor="sw", fill="#9a9ca3", font=("Segoe UI", 8),
+            self.create_text(x1 + 6 * self.ui, y2 - 4 * self.ui, anchor="sw", fill="#9a9ca3", font=("Segoe UI", 8),
                              text=f"{m.index + 1}: {m.rect.width}x{m.rect.height}"
                                   + ("  primary" if m.primary else ""))
 
@@ -118,19 +122,22 @@ class LayoutCanvas(tk.Canvas):
         sel = i == self.selected
         state = app.get("state", "normal")
         if state == "minimized":
-            self.create_rectangle(x1, y1, x2, y2, outline=color, width=3 if sel else 2, dash=(6, 4))
+            self.create_rectangle(x1, y1, x2, y2, outline=color,
+                                  width=(3 if sel else 2) * self.ui, dash=(6, 4))
         else:
             self.create_rectangle(x1, y1, x2, y2, fill=color, outline="white" if sel else "#111",
-                                  width=3 if sel else 1)
+                                  width=(3 if sel else 1) * self.ui)
         label = f"{i + 1}. {app.get('name') or 'App'}"
         if state != "normal":
             label += f"\n({state})"
-        self.create_text(x1 + 6, y1 + 4, anchor="nw", text=label, width=max(20, x2 - x1 - 10),
+        self.create_text(x1 + 6 * self.ui, y1 + 4 * self.ui, anchor="nw", text=label,
+                         width=max(20, x2 - x1 - 10 * self.ui),
                          fill="white" if state != "minimized" else color,
                          font=("Segoe UI", 10, "bold"))
         if sel and state == "normal":
             for hx, hy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
-                self.create_rectangle(hx - 4, hy - 4, hx + 4, hy + 4, fill="white", outline="#111")
+                k = 4 * self.ui
+                self.create_rectangle(hx - k, hy - k, hx + k, hy + k, fill="white", outline="#111")
 
     # ----------------------------------------------------------------- hit testing
     def _hit(self, cx: float, cy: float) -> tuple[int, str]:
@@ -140,16 +147,16 @@ class LayoutCanvas(tk.Canvas):
             order.append(self.selected)
         for i in reversed(order):
             x1, y1, x2, y2 = self.canvas_rect(self.app_rect(i))
-            if x1 - EDGE <= cx <= x2 + EDGE and y1 - EDGE <= cy <= y2 + EDGE:
+            if x1 - self.edge <= cx <= x2 + self.edge and y1 - self.edge <= cy <= y2 + self.edge:
                 edges = ""
                 if self.apps[i].get("state", "normal") == "normal":
-                    if abs(cx - x1) <= EDGE:
+                    if abs(cx - x1) <= self.edge:
                         edges += "l"
-                    elif abs(cx - x2) <= EDGE:
+                    elif abs(cx - x2) <= self.edge:
                         edges += "r"
-                    if abs(cy - y1) <= EDGE:
+                    if abs(cy - y1) <= self.edge:
                         edges += "t"
-                    elif abs(cy - y2) <= EDGE:
+                    elif abs(cy - y2) <= self.edge:
                         edges += "b"
                 inside = x1 <= cx <= x2 and y1 <= cy <= y2
                 if inside or edges:
@@ -176,7 +183,7 @@ class LayoutCanvas(tk.Canvas):
         self.redraw()
 
     def _snap_value(self, v: float, lines: list[float]) -> tuple[float, float]:
-        best, dist = v, SNAP_PX / self.scale + 1
+        best, dist = v, self.snap_px / self.scale + 1
         for line in lines:
             d = abs(line - v)
             if d < dist:
@@ -221,12 +228,12 @@ class LayoutCanvas(tk.Canvas):
                 xs, ys = self._snap_lines(m)
                 nl, dl = self._snap_value(l, xs)
                 nr, dr = self._snap_value(r, xs)
-                if min(dl, dr) <= SNAP_PX / self.scale:
+                if min(dl, dr) <= self.snap_px / self.scale:
                     shift = (nl - l) if dl <= dr else (nr - r)
                     l, r = l + shift, r + shift
                 nt, dt = self._snap_value(t, ys)
                 nb, db = self._snap_value(b, ys)
-                if min(dt, db) <= SNAP_PX / self.scale:
+                if min(dt, db) <= self.snap_px / self.scale:
                     shift = (nt - t) if dt <= db else (nb - b)
                     t, b = t + shift, b + shift
         else:

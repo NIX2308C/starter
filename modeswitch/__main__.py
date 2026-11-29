@@ -5,6 +5,7 @@
     python -m modeswitch next       switch to the next mode once and exit
     python -m modeswitch apply NAME switch to a mode by name and exit
     python -m modeswitch windows    list open windows (for debugging matches)
+    python -m modeswitch dnd alarms test Do Not Disturb (alarms | priority | off)
 """
 from __future__ import annotations
 
@@ -36,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = sub.add_parser("apply")
     ap.add_argument("name")
     sub.add_parser("windows")
+    dp = sub.add_parser("dnd", help="test Do Not Disturb on its own")
+    dp.add_argument("level", choices=["off", "priority", "alarms"])
     args = p.parse_args(argv)
     _setup_logging(args.verbose)
 
@@ -51,6 +54,12 @@ def main(argv: list[str] | None = None) -> int:
         for w in winapi.list_windows():
             print(f"{w.exe:28} {w.rect.width}x{w.rect.height}@{w.rect.left},{w.rect.top}  {w.title}")
         return 0
+
+    if args.cmd == "dnd":
+        ok = winapi.set_do_not_disturb(args.level)
+        print(f"Do Not Disturb -> {args.level}: {'call succeeded' if ok else 'call FAILED'}"
+              " - check the bell icon / Quick Settings to see if Windows actually changed it")
+        return 0 if ok else 1
 
     if args.cmd in ("next", "apply"):
         from .switcher import Switcher
