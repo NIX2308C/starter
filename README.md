@@ -11,8 +11,9 @@ Press one hotkey to switch your Windows PC between **modes** you design. Each mo
 - run any extra commands
 - switch on its own **at set times** or **when a program starts**, e.g. a game
 
-A banner slides in from the right edge of the screen showing the new mode's name, then
-hides after 2 seconds.
+A banner slides in from the right edge of the screen with the new mode's name. It shows
+progress while apps open ("Opening Discord (2/4)..."), then a summary like *Opened 3 apps ·
+closed Discord · DND on*, and hides 2 seconds later.
 
 ![editor](docs/editor.png)
 
@@ -30,8 +31,13 @@ the tray icon's *Open editor...*.
 |---|---|
 | **Ctrl+Alt+Shift+D** | next mode |
 | **Ctrl+Alt+Shift+A** | previous mode |
+| **Ctrl+Alt+Shift+1 ... 9** | jump straight to mode 1 ... 9 |
 
-Both can be changed. Each mode can also have its own jump-to hotkey. Make as many modes as
+All of these can be changed or turned off. A mode can also have its own jump-to hotkey.
+
+**Undo:** switch back to the previous mode within 10 seconds (e.g. press A right after D)
+and the windows that were just closed come back exactly where they were. An undo doesn't
+re-send that mode's web requests or re-run its commands. Make as many modes as
 you like. Tick **Start ModeSwitch with Windows** in the editor to start it at login.
 
 ## Editor
@@ -44,17 +50,30 @@ you like. Tick **Start ModeSwitch with Windows** in the editor to start it at lo
   - Drag boxes on the monitor picture to move them; drag edges to resize. **Shift** turns
     snapping off, **double-click** maximizes, **right-click** gives presets.
   - Apps open **in list order**: each window must appear before the next app starts.
+    Games and launchers (Steam, Epic, `steam://` links...) get up to 2 minutes; other apps
+    20 seconds. *Wait up to* overrides this per app.
 - **Wallpaper & Do Not Disturb**: wallpapers per monitor (monitors are auto-detected).
   For "everything except Discord", choose *On - only apps in my priority list*, press
   *Choose which apps get through...* and add Discord to Windows' priority list.
 - **Auto-switch**: times and days, and/or programs that switch to this mode when they
   start. It can switch back when that program closes. Pause it from the tray menu.
-- **Extras & Alexa**: what to close when entering, commands to run, and web requests to send.
-  *How to trigger Alexa* walks you through the Voice Monkey setup.
+- **Extras & Alexa**: **When entering** (close programs, run commands, send web requests)
+  and **When leaving** (close the mode's windows, run commands, send web requests, e.g. a
+  "goodnight" Alexa routine). *How to trigger Alexa* walks you through the Voice Monkey
+  setup.
 - **Settings**: theme (**System default / Dark / Light**), banner on/off, quitting tray apps,
   start with Windows.
 
 The tray app reloads your settings as soon as you press **Save**.
+
+## Order of a switch
+
+1. the previous mode's *when leaving* commands and web requests
+2. close the previous mode's windows, then any programs listed to close
+3. wallpaper
+4. apps, one after another, each waiting for its window (games included)
+5. Do Not Disturb
+6. *when entering* web requests and commands
 
 ## How closing works
 

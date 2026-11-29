@@ -81,8 +81,9 @@ def main(argv: list[str] | None = None) -> int:
         prev = modes[cur] if 0 <= cur < len(modes) else None
         prev_windows = [OpenedWindow.from_json(d) for d in state.get("opened", [])]
         config.save_state({"current": idx})
-        opened = Switcher(cfg).apply(modes[idx], prev, prev_windows)
-        config.save_state({"current": idx, "opened": [w.to_json() for w in opened]})
+        result = Switcher(cfg).apply(modes[idx], prev, prev_windows)
+        config.save_state({"current": idx, "opened": [w.to_json() for w in result.opened]})
+        print(f"{modes[idx]['name']}: {', '.join(result.summary) or 'done'}")
         return 0
 
     from .daemon import ModeSwitchDaemon

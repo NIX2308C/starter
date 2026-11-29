@@ -25,11 +25,26 @@ class Banner:
         self.theme_getter = theme_getter
         self.q: queue.Queue = queue.Queue()
         self.win = None
+        self.sub_label = None
+        self.hide_job = None
+        self.slid_in = False
+        self.pending_finish = None
+        self._hide = lambda: None
         self.anim_id = 0
         threading.Thread(target=self._run, name="banner", daemon=True).start()
 
-    def show(self, title: str, subtitle: str, color: str, seconds: float = 2.0) -> None:
-        self.q.put((title, subtitle, color, seconds))
+    def show(self, title: str, subtitle: str, color: str, seconds: float = 2.0,
+             hold: bool = False) -> None:
+        """Slide in. With hold=True it stays until finish() is called (max 90 s)."""
+        self.q.put(("show", title, subtitle, color, seconds, hold))
+
+    def progress(self, subtitle: str) -> None:
+        """Change the second line while the banner is held."""
+        self.q.put(("progress", subtitle))
+
+    def finish(self, subtitle: str, seconds: float = 2.0) -> None:
+        """Show the final second line, then hide after `seconds`."""
+        self.q.put(("finish", subtitle, seconds))
 
     # ------------------------------------------------------------------ Tk thread
     def _run(self) -> None:
@@ -48,14 +63,32 @@ class Banner:
     def _poll(self) -> None:
         try:
             while True:
-                self._show(*self.q.get_nowait())
+                kind, *args = self.q.get_nowait()
+                if kind == "show":
+                    self._show(*args)
+                elif self.win is not None and self.sub_label is not None:
+                    self.sub_label.configure(text=args[0])
+                    if kind == "finish":
+                        self.pending_finish = args[1]
+                        if self.slid_in:
+                            self._schedule_hide(args[1])
         except queue.Empty:
             pass
         except Exception:  # noqa: BLE001
             log.exception("banner failed")
         self.root.after(50, self._poll)
 
-    def _show(self, title: str, subtitle: str, color: str, seconds: float) -> None:
+    def _schedule_hide(self, seconds: float) -> None:
+        if self.win is None:
+            return
+        if self.hide_job is not None:
+            try:
+                self.win.after_cancel(self.hide_job)
+            except self.tk.TclError:
+                pass
+        self.hide_job = self.win.after(int(seconds * 1000), self._hide)
+
+    def _show(self, title: str, subtitle: str, color: str, seconds: float, hold: bool) -> None:
         from .theme import PALETTES, resolve
         tk, s = self.tk, self.scale
         p = PALETTES[resolve(self.theme_getter())]
@@ -78,11 +111,13 @@ class Banner:
         text.pack(side="left", fill="both")
         tk.Label(text, text=title, bg=p["panel"], fg=p["fg"], font=("Segoe UI Semibold", 20),
                  anchor="w").pack(anchor="w")
-        if subtitle:
-            tk.Label(text, text=subtitle, bg=p["panel"], fg=p["muted"], font=("Segoe UI", 10),
-                     anchor="w").pack(anchor="w")
+        self.sub_label = tk.Label(text, text=subtitle, bg=p["panel"], fg=p["muted"],
+                                  font=("Segoe UI", 10), anchor="w", justify="left")
+        self.sub_label.pack(anchor="w")
         content.update_idletasks()
-        full_w = max(int(300 * s), content.winfo_reqwidth() + int(40 * s))
+        # Wide enough for a typical summary line, so updates don't need a resize.
+        full_w = max(int(380 * s), content.winfo_reqwidth() + int(40 * s))
+        self.sub_label.configure(wraplength=full_w - int(60 * s))
         h = content.winfo_reqheight()
 
         mons = winapi.get_monitors()
@@ -113,11 +148,25 @@ class Banner:
                 then()
 
         def hide():
-            frame(0, 15, _ease_in, True, finish)
+            if my_id == self.anim_id:
+                frame(0, 15, _ease_in, True, finish)
 
         def finish():
             if my_id == self.anim_id:
                 win.destroy()
                 self.win = None
+                self.sub_label = None
 
-        frame(0, 18, _ease_out, False, lambda: win.after(int(seconds * 1000), hide))
+        self._hide = hide
+        self.hide_job = None
+        self.slid_in = False
+        self.pending_finish = None
+
+        def shown():
+            self.slid_in = True
+            if self.pending_finish is not None:
+                self._schedule_hide(self.pending_finish)
+            else:
+                self._schedule_hide(90 if hold else seconds)  # held banners hide on finish()
+
+        frame(0, 18, _ease_out, False, shown)

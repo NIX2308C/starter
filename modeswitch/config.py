@@ -41,6 +41,7 @@ DEFAULT_APP = {
     "focus": False,        # give this window keyboard focus at the end
     "wait_seconds": 0.0,   # extra pause after this app's window appears
     "urls": [],            # websites to open (makes this a browser window)
+    "max_wait": 0,         # seconds to wait for the window; 0 = auto (longer for games)
 }
 
 DEFAULT_WALLPAPER = {
@@ -59,6 +60,8 @@ DEFAULT_MODE = {
     "close_on_enter": [],         # exe names to close when entering this mode
     "commands": [],               # shell commands run when entering this mode
     "webhooks": [],               # URLs requested when entering (Alexa via Voice Monkey, IFTTT...)
+    "leave_commands": [],         # shell commands run when leaving this mode
+    "leave_webhooks": [],         # URLs requested when leaving this mode
     "auto": {                     # automatic switching
         "times": [],              # [{"time": "09:00", "days": [0..6]}], 0 = Monday
         "apps": [],               # switch here when one of these exe names starts
@@ -75,6 +78,9 @@ DEFAULT_CONFIG = {
     "wallpaper_engine_path": "",  # auto-detected if empty
     "launch_timeout": 20,         # seconds to wait for each app's window
     "settle_seconds": 1.5,        # re-check positions after this long
+    "number_hotkeys": True,       # ctrl+alt+shift+1..9 jump to modes 1..9
+    "undo_seconds": 10,           # going back within this long restores what was closed
+    "game_wait": 120,             # max seconds to wait for a game's window
     "show_banner": True,          # slide-in bar showing the new mode's name
     "banner_seconds": 2.0,
     "theme": "system",            # system | dark | light
@@ -105,6 +111,18 @@ def home_dir() -> str:
     return base
 
 
+def number_hotkey(index: int) -> str:
+    """The automatic jump hotkey for the mode at `index` ('' past the 9th)."""
+    return f"ctrl+alt+shift+{index + 1}" if 0 <= index < 9 else ""
+
+
+def effective_mode_hotkey(cfg: dict, index: int) -> str:
+    mode = cfg["modes"][index]
+    if mode.get("hotkey"):
+        return mode["hotkey"]
+    return number_hotkey(index) if cfg.get("number_hotkeys", True) else ""
+
+
 def config_path() -> str:
     return os.path.join(home_dir(), "config.json")
 
@@ -129,7 +147,7 @@ def normalize_app(app: dict) -> dict:
     a = _merge(DEFAULT_APP, app)
     if a["state"] not in APP_STATES:
         a["state"] = "normal"
-    for k in ("x", "y", "w", "h", "wait_seconds"):
+    for k in ("x", "y", "w", "h", "wait_seconds", "max_wait"):
         try:
             a[k] = float(a[k])
         except (TypeError, ValueError):
@@ -160,7 +178,7 @@ def normalize_mode(mode: dict) -> dict:
     if isinstance(m["auto"]["apps"], str):
         m["auto"]["apps"] = m["auto"]["apps"].splitlines()
     m["auto"]["apps"] = [a.strip() for a in m["auto"]["apps"] if str(a).strip()]
-    for key in ("close_on_enter", "commands", "webhooks"):
+    for key in ("close_on_enter", "commands", "webhooks", "leave_commands", "leave_webhooks"):
         if isinstance(m[key], str):
             m[key] = [line for line in m[key].splitlines()]
         m[key] = [s.strip() for s in m[key] if str(s).strip()]

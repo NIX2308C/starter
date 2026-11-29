@@ -345,7 +345,8 @@ class Editor:
         self.theme_cb.bind("<<ComboboxSelected>>", lambda e: self._on_theme_pick())
         self.theme_cb.grid(row=r, column=1, columnspan=2, sticky="ew", pady=(6, 0))
         r += 1
-        for key, text in (("show_banner", "Show a banner when switching"),
+        for key, text in (("number_hotkeys", "Ctrl+Alt+Shift+1-9 jump to modes 1-9"),
+                          ("show_banner", "Show a banner when switching"),
                           ("quit_tray_apps", "Fully quit apps that hide in the tray")):
             var = tk.BooleanVar(value=bool(self.cfg.get(key, True)))
             var.trace_add("write", lambda *_a, k=key, v=var: self._set_global(k, v.get()))
@@ -361,10 +362,13 @@ class Editor:
         self.name_var = self._mode_var("name", on_change=self.refresh_modes)
         self.mode_hotkey_var = self._mode_var("hotkey")
         ttk.Label(head, text="Mode name").pack(side="left")
-        ttk.Entry(head, textvariable=self.name_var, width=24, font=("Segoe UI", 11)).pack(side="left", padx=6)
-        ttk.Label(head, text="Jump straight to this mode with").pack(side="left", padx=(16, 4))
-        ttk.Entry(head, textvariable=self.mode_hotkey_var, width=18).pack(side="left")
+        ttk.Entry(head, textvariable=self.name_var, width=20, font=("Segoe UI", 11)).pack(side="left", padx=6)
+        ttk.Label(head, text="Jump-to hotkey").pack(side="left", padx=(16, 4))
+        ttk.Entry(head, textvariable=self.mode_hotkey_var, width=16).pack(side="left")
         ttk.Button(head, text="Record", command=lambda: record_hotkey(self.root, self.mode_hotkey_var.set)).pack(side="left", padx=4)
+        self.jump_hint = tk.StringVar()
+        ttk.Label(head, textvariable=self.jump_hint, style="Muted.TLabel").pack(side="left", padx=6)
+        self.mode_hotkey_var.trace_add("write", lambda *_: self.update_jump_hint())
 
         nb = ttk.Notebook(right)
         nb.pack(fill="both", expand=True)
@@ -467,8 +471,17 @@ class Editor:
         cb2 = ttk.Checkbutton(checks, text="Focus it at the end", variable=self.focus_var)
         cb2.pack(side="left", padx=(10, 0))
         self.wait_var = self._app_var("wait_seconds")
-        sp = ttk.Spinbox(f, from_=0, to=30, increment=0.5, textvariable=self.wait_var, width=6)
-        labeled(f, "Pause after (s)", 10, sp, sticky="w")
+        self.max_wait_var = self._app_var("max_wait")
+        waits = ttk.Frame(f)
+        waits.grid(row=10, column=0, columnspan=3, sticky="w", pady=2)
+        ttk.Label(waits, text="Wait up to").pack(side="left")
+        sp = ttk.Spinbox(waits, from_=0, to=600, increment=10, textvariable=self.max_wait_var, width=4)
+        sp.pack(side="left", padx=4)
+        ttk.Label(waits, text="s (0 = auto)   then pause").pack(side="left")
+        sp2 = ttk.Spinbox(waits, from_=0, to=30, increment=0.5, textvariable=self.wait_var, width=4)
+        sp2.pack(side="left", padx=4)
+        ttk.Label(waits, text="s").pack(side="left")
+        self.app_widgets.append(sp2)
         self.app_widgets += [cb1, cb2, sp]
 
         top = ttk.Frame(main)
@@ -513,26 +526,39 @@ class Editor:
                           "differ from the numbers in the layout.", style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
 
     def _build_extras_tab(self, tab):
+        cols = ttk.Frame(tab)
+        cols.pack(fill="both", expand=True)
+        cols.columnconfigure(0, weight=1, uniform="c")
+        cols.columnconfigure(1, weight=1, uniform="c")
+        enter = ttk.LabelFrame(cols, text="When entering this mode", padding=8)
+        leave = ttk.LabelFrame(cols, text="When leaving this mode", padding=8)
+        enter.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        leave.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+        def box(parent, label, height):
+            ttk.Label(parent, text=label, style="Muted.TLabel").pack(anchor="w", pady=(8, 2))
+            st = ScrollText(parent, height=height)
+            st.pack(fill="x")
+            return st
+
+        self.close_text = box(enter, "Close these programs (one exe per line, e.g. steam.exe)", 3)
+        self.cmd_text = box(enter, "Run commands (one per line, e.g. start https://music.youtube.com)", 3)
+        self.hook_text = box(enter, "Send web requests (one URL per line; 'POST url' for POST)", 3)
+
         self.close_exit_var = self._mode_var("close_apps_on_exit", tk.BooleanVar)
-        ttk.Checkbutton(tab, text="When leaving this mode, close the windows it opened (unless the next mode "
-                                  "uses the same app)", variable=self.close_exit_var).pack(anchor="w")
-        ttk.Label(tab, text="Close these programs when entering this mode (one exe name per line, e.g. steam.exe):"
-                  ).pack(anchor="w", pady=(12, 2))
-        self.close_text = ScrollText(tab, height=5)
-        self.close_text.pack(fill="x")
-        ttk.Label(tab, text="Run these commands when entering this mode (one per line; e.g. "
-                            "start https://music.youtube.com):").pack(anchor="w", pady=(12, 2))
-        self.cmd_text = ScrollText(tab, height=4)
-        self.cmd_text.pack(fill="x")
-        hook_row = ttk.Frame(tab)
-        hook_row.pack(fill="x", pady=(12, 2))
-        ttk.Label(hook_row, text="Web requests to send when entering this mode (one URL per line; "
-                                 "prefix with POST for a POST). Use these for Alexa, IFTTT, Home Assistant...").pack(side="left")
-        ttk.Button(hook_row, text="How to trigger Alexa", command=self.alexa_help).pack(side="right")
-        self.hook_text = ScrollText(tab, height=4)
-        self.hook_text.pack(fill="x")
+        ttk.Checkbutton(leave, text="Close the windows this mode opened\n(unless the next mode uses the same app)",
+                        variable=self.close_exit_var).pack(anchor="w")
+        self.leave_cmd_text = box(leave, "Run commands", 3)
+        self.leave_hook_text = box(leave, "Send web requests (e.g. a 'goodnight' Alexa routine)", 3)
+
+        row = ttk.Frame(tab)
+        row.pack(fill="x", pady=(10, 0))
+        ttk.Label(row, text="Web requests can start Alexa routines, IFTTT applets, Home Assistant scenes...",
+                  style="Muted.TLabel").pack(side="left")
+        ttk.Button(row, text="How to trigger Alexa", command=self.alexa_help).pack(side="right")
         for st, key in ((self.close_text, "close_on_enter"), (self.cmd_text, "commands"),
-                        (self.hook_text, "webhooks")):
+                        (self.hook_text, "webhooks"), (self.leave_cmd_text, "leave_commands"),
+                        (self.leave_hook_text, "leave_webhooks")):
             st.text.bind("<KeyRelease>", lambda e, st=st, key=key: self._on_text(st, key))
 
     def _build_auto_tab(self, tab):
@@ -563,6 +589,14 @@ class Editor:
         self.return_var.trace_add("write", lambda *_: self._on_return_toggle())
         ttk.Checkbutton(a, text="Go back to the previous mode when that program closes",
                         variable=self.return_var).pack(anchor="w", pady=(6, 0))
+
+    def update_jump_hint(self):
+        if not self.mode:
+            self.jump_hint.set("")
+            return
+        auto = config.number_hotkey(self.mi) if self.cfg.get("number_hotkeys", True) else ""
+        pretty = "+".join(k.capitalize() for k in auto.split("+"))
+        self.jump_hint.set(f"empty = {pretty}" if auto and not self.mode.get("hotkey") else "")
 
     # ---------------------------------------------------------------- auto-switch
     def refresh_times(self):
@@ -681,7 +715,7 @@ class Editor:
                 val = var.get()
             except tk.TclError:
                 return
-            if key == "wait_seconds":
+            if key in ("wait_seconds", "max_wait"):
                 try:
                     val = float(val or 0)
                 except ValueError:
@@ -728,10 +762,13 @@ class Editor:
         self.close_text.set_lines(m["close_on_enter"])
         self.cmd_text.set_lines(m["commands"])
         self.hook_text.set_lines(m["webhooks"])
+        self.leave_cmd_text.set_lines(m["leave_commands"])
+        self.leave_hook_text.set_lines(m["leave_webhooks"])
         self.auto_apps_text.set_lines(m["auto"]["apps"])
         self.return_var.set(bool(m["auto"]["return_on_close"]))
         self._loading = False
         self.refresh_times()
+        self.update_jump_hint()
         self.refresh_modes()
         self.refresh_wallpapers()
         self.refresh_apps()
@@ -1079,7 +1116,8 @@ class Editor:
     def hotkey_problems(self) -> list[str]:
         problems, seen = [], {}
         named = [("Next mode", self.cfg.get("hotkey", "")), ("Previous mode", self.cfg.get("previous_hotkey", ""))]
-        named += [(f"Mode '{m['name']}'", m.get("hotkey", "")) for m in self.cfg["modes"]]
+        named += [(f"Mode '{m['name']}'", config.effective_mode_hotkey(self.cfg, i))
+                  for i, m in enumerate(self.cfg["modes"])]
         for who, combo in named:
             if not combo.strip():
                 continue
@@ -1124,11 +1162,13 @@ class Editor:
                     cur = int(state.get("current", -1))
                     prev = cfg["modes"][cur] if 0 <= cur < len(cfg["modes"]) else None
                     prev_windows = [OpenedWindow.from_json(d) for d in state.get("opened", [])]
-                    opened = Switcher(cfg).apply(mode, prev, prev_windows)
-                    config.save_state({"current": self.mi, "opened": [w.to_json() for w in opened]})
+                    result = Switcher(cfg).apply(mode, prev, prev_windows)
+                    config.save_state({"current": self.mi, "opened": [w.to_json() for w in result.opened]})
+                    summary = ", ".join(result.summary)
                 else:
-                    Switcher(cfg).place_apps(mode, launch_apps=False)
-                msg = f"Applied '{mode['name']}'."
+                    _, _, n = Switcher(cfg).place_apps(mode, launch_apps=False)
+                    summary = f"arranged {n} open window(s)"
+                msg = f"Applied '{mode['name']}': {summary or 'done'}."
             except Exception as e:  # noqa: BLE001
                 log.exception("test failed")
                 msg = f"Failed: {e}"

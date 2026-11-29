@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime
 
 from . import config, winapi
@@ -37,6 +38,7 @@ class ModeSwitchDaemon:
         self.auto = AutoSwitcher()
         self.auto_paused = False
         self.banner = Banner(lambda: self.cfg.get("theme", "system"))
+        self.undo: dict | None = None
 
     # ------------------------------------------------------------ mode switching
     @property
@@ -65,25 +67,48 @@ class ModeSwitchDaemon:
             self.state = config.load_state()  # the editor / command line may have changed it
             if not 0 <= index < len(self.modes):
                 return
-            prev = self.modes[self.current] if 0 <= self.current < len(self.modes) else None
+            cur = self.current
+            prev = self.modes[cur] if 0 <= cur < len(self.modes) else None
             prev_windows = [OpenedWindow.from_json(d) for d in self.state.get("opened", [])]
             mode = self.modes[index]
+
+            # Going straight back within a few seconds undoes the last switch: the windows it
+            # closed come back exactly where they were.
+            u = self.undo
+            undo_layout = None
+            if (u and u["from"] == index and u["to"] == cur
+                    and time.time() - u["time"] <= float(self.cfg.get("undo_seconds", 10))):
+                undo_layout = u["layout"]
+            self.undo = None
+
             self.state["current"] = index
             config.save_state(self.state)
             self._refresh_icon()
-            if self.cfg.get("show_banner", True):
-                sub = f"Mode {index + 1} of {len(self.modes)}"
-                if reason:
-                    sub += f"  \u00b7  {reason}"
-                self.banner.show(mode["name"], sub, PALETTE[index % len(PALETTE)],
-                                 float(self.cfg.get("banner_seconds", 2.0)))
+            banner = self.cfg.get("show_banner", True)
+            if banner:
+                title = ("\u21a9  " if undo_layout is not None else "") + mode["name"]
+                first = "Undoing..." if undo_layout is not None else reason or "Switching..."
+                self.banner.show(title, first, PALETTE[index % len(PALETTE)], hold=True)
             if reason:
                 log.info("auto-switch: %s", reason)
-            opened = Switcher(self.cfg).apply(mode, prev, prev_windows)
-            self.state["opened"] = [w.to_json() for w in opened]
+            result = Switcher(self.cfg).apply(mode, prev, prev_windows, undo_layout=undo_layout,
+                                              progress=self.banner.progress if banner else None)
+            self.state["opened"] = [w.to_json() for w in result.opened]
             config.save_state(self.state)
+            if prev is not None and undo_layout is None:
+                self.undo = {"from": cur, "to": index, "time": time.time(),
+                             "layout": result.closed_layout}
+            if banner:
+                parts = (["undone"] if undo_layout is not None else []) + result.summary
+                if reason and undo_layout is None:
+                    parts.insert(0, reason)
+                text = "  \u00b7  ".join(parts) or f"Mode {index + 1} of {len(self.modes)}"
+                self.banner.finish(text[:1].upper() + text[1:],
+                                   float(self.cfg.get("banner_seconds", 2.0)))
         except Exception:
             log.exception("mode switch failed")
+            if self.cfg.get("show_banner", True):
+                self.banner.finish("Something went wrong - see the log", 4)
         finally:
             self.auto.resync(winapi.running_exes(), datetime.now())
             self.busy.release()
@@ -132,8 +157,8 @@ class ModeSwitchDaemon:
     def register_hotkeys(self) -> None:
         bindings = [(self.cfg.get("hotkey"), lambda: self.next_mode(1)),
                     (self.cfg.get("previous_hotkey"), lambda: self.next_mode(-1))]
-        for i, mode in enumerate(self.modes):
-            bindings.append((mode.get("hotkey"), lambda i=i: self.switch_to(i)))
+        for i in range(len(self.modes)):
+            bindings.append((config.effective_mode_hotkey(self.cfg, i), lambda i=i: self.switch_to(i)))
         self.hotkeys.set_bindings(bindings)
 
     def _hotkeys_failed(self, combos: list[str]) -> None:
