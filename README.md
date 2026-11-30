@@ -19,9 +19,10 @@ closed Discord · DND on*, and hides 2 seconds later.
 
 ## Install (Windows 10/11)
 
-1. Open the repository's **Actions** tab on GitHub, click the latest **Build ModeSwitch.exe**
-   run, and download **ModeSwitchSetup** from the *Artifacts* section (you'll get a zip).
-2. Unzip it and run **ModeSwitchSetup.exe**. It installs just for you (no admin needed).
+1. Download the installer:
+   **https://github.com/NIX2308C/starter/releases/download/modeswitch-latest/ModeSwitchSetup.exe**
+   (always the newest build; also on the repository's *Releases* page).
+2. Run **ModeSwitchSetup.exe**. It installs just for you (no admin needed).
    You can tick *Start ModeSwitch when I sign in* and *Create a desktop shortcut*.
    Windows may warn "Windows protected your PC" because the installer isn't signed:
    click **More info -> Run anyway**.

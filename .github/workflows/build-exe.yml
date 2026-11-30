@@ -10,6 +10,9 @@ on:
       - ".github/workflows/build-exe.yml"
   workflow_dispatch:
 
+permissions:
+  contents: write   # to publish the installer as a release download
+
 jobs:
   build:
     runs-on: windows-latest
@@ -69,3 +72,19 @@ jobs:
         with:
           name: ModeSwitch-exe
           path: dist/ModeSwitch.exe
+
+      - name: Publish as the "ModeSwitch (latest)" release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: modeswitch-latest
+          name: ModeSwitch (latest build)
+          prerelease: true
+          make_latest: false
+          body: |
+            Download **ModeSwitchSetup.exe** below and run it.
+            Windows may say "Windows protected your PC" because the installer isn't signed: click **More info -> Run anyway**.
+            Built from ${{ github.sha }}.
+          files: |
+            dist/ModeSwitchSetup.exe
+            dist/ModeSwitch.exe
