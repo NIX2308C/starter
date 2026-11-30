@@ -34,6 +34,7 @@ jobs:
           python -m modeswitch windows
           python -c "from modeswitch import winapi, catalog; print(sorted(winapi.running_exes())[:10]); print(catalog.list_browsers())"
           python -c "import modeswitch.editor, modeswitch.dialogs, modeswitch.style; print('editor imports OK')"
+          python -c "import modeswitch.daemon as d; print('tray imports OK')"
 
       - name: Build exe
         run: |

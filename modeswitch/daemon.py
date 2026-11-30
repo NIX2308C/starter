@@ -200,10 +200,17 @@ class ModeSwitchDaemon:
             log.debug("icon refresh failed", exc_info=True)
 
     def _menu(self):
+        # pystray inspects each action's argument count and only accepts 0-2 parameters,
+        # so per-mode callbacks are built by factories instead of `lambda ..., i=i:` defaults.
+        def switch_action(i):
+            return lambda: self.switch_to(i)
+
+        def is_current(i):
+            return lambda _item: self.current == i
+
         def mode_items():
             for i, mode in enumerate(self.modes):
-                yield pystray.MenuItem(mode["name"], lambda _icon, _item, i=i: self.switch_to(i),
-                                       checked=lambda _item, i=i: self.current == i, radio=True)
+                yield pystray.MenuItem(mode["name"], switch_action(i), checked=is_current(i), radio=True)
         return pystray.Menu(
             pystray.MenuItem("Next mode", lambda *_: self.next_mode(1), default=True),
             pystray.Menu.SEPARATOR,

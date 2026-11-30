@@ -13,7 +13,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import __version__, config, style, ui, wallpaper, winapi
+from . import __version__, config, palettes, style, ui, wallpaper, winapi
 from .config import MODE_COLORS, mode_color
 from .dialogs import (InstalledAppPicker, ProgramPicker, TimeDialog, WallpaperPicker, WebsitesDialog,
                       WindowPicker, ask_text, record_hotkey)
@@ -116,7 +116,7 @@ class Editor:
         for w in self.root.winfo_children():
             w.destroy()
         self.unsaved = None
-        self.pal = p = style.palette(self.cfg.get("theme", "system"))
+        self.pal = p = palettes.palette(self.cfg.get("theme", "system"))
         ctk.set_appearance_mode(p["name"])
         self.root.configure(fg_color=p["main"])
         self.root.after(20, lambda: style.dark_titlebar(self.root, p))

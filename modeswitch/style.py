@@ -7,7 +7,6 @@ import tkinter as tk
 import customtkinter as ctk
 
 from . import winapi
-from .palettes import PALETTES, palette, resolve  # noqa: F401 - re-exported
 
 
 FAMILY = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
