@@ -27,6 +27,31 @@ def _setup_logging(verbose: bool) -> None:
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
 
 
+def _selftest() -> int:
+    """Open the editor (and its settings page) for a moment and record the result."""
+    import os
+    import traceback
+    marker = os.path.join(config.home_dir(), "selftest-result.txt")
+    try:
+        time_ = __import__("time")
+        time_.sleep(2)  # make sure a parent that spawned us has exited and cleaned up
+        import customtkinter as ctk
+
+        from .editor import Editor
+        root = ctk.CTk()
+        ed = Editor(root)
+        root.update()
+        ed.open_settings("appearance")
+        root.update()
+        root.destroy()
+        result = "OK"
+    except Exception:  # noqa: BLE001
+        result = "FAILED\n" + traceback.format_exc()
+    with open(marker, "w", encoding="utf-8") as f:
+        f.write(result)
+    return 0 if result == "OK" else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="modeswitch")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -37,10 +62,22 @@ def main(argv: list[str] | None = None) -> int:
     ap = sub.add_parser("apply")
     ap.add_argument("name")
     sub.add_parser("windows")
+    sub.add_parser("selftest", help=argparse.SUPPRESS)        # used by the Windows build
+    sub.add_parser("selftest-spawn", help=argparse.SUPPRESS)
     dp = sub.add_parser("dnd", help="test Do Not Disturb on its own")
     dp.add_argument("level", choices=["off", "priority", "alarms"])
     args = p.parse_args(argv)
     _setup_logging(args.verbose)
+
+    if args.cmd == "selftest-spawn":
+        # Start an independent copy that runs the self-test, then exit straight away -
+        # the same pattern as opening the editor from a second launch.
+        from .daemon import spawn_self
+        spawn_self("selftest")
+        return 0
+
+    if args.cmd == "selftest":
+        return _selftest()
 
     if args.cmd == "editor":
         from .editor import run_editor

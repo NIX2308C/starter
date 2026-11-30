@@ -22,7 +22,7 @@ PALETTE = config.PALETTE
 try:
     import pystray
     from PIL import Image, ImageDraw, ImageFont
-except ImportError:  # pragma: no cover
+except Exception:  # noqa: BLE001 - missing, or no tray backend on this system
     pystray = None
 
 
@@ -269,16 +269,33 @@ def _project_root() -> str:
 FROZEN = getattr(sys, "frozen", False)  # running as the single ModeSwitch.exe
 
 
+def spawn_self(*args: str) -> None:
+    """Start another copy of ModeSwitch.exe as an independent process.
+
+    A one-file PyInstaller exe unpacks itself to a temporary _MEI folder. A child started
+    with sys.executable would normally reuse the parent's folder, which is deleted when the
+    parent exits, so the child then fails to find its files (e.g. CustomTkinter's themes).
+    PYINSTALLER_RESET_ENVIRONMENT makes the child unpack its own copy.
+    """
+    env = os.environ.copy()
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    for key in list(env):
+        if key.startswith("_PYI_") or key == "_MEIPASS2":
+            del env[key]
+    flags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0  # DETACHED | NEW_GROUP
+    subprocess.Popen([sys.executable, *args], env=env, close_fds=True, creationflags=flags)
+
+
 def open_editor() -> None:
     if FROZEN:
-        subprocess.Popen([sys.executable, "editor"])
+        spawn_self("editor")
     else:
         subprocess.Popen([_python_gui_exe(), "-m", "modeswitch", "editor"], cwd=_project_root())
 
 
 def start_background_app() -> None:
     if FROZEN:
-        subprocess.Popen([sys.executable])
+        spawn_self()
     else:
         subprocess.Popen([_python_gui_exe(), os.path.join(_project_root(), "ModeSwitch.pyw")],
                          cwd=_project_root())
