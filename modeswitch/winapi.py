@@ -418,6 +418,9 @@ if IS_WINDOWS:
         ex = _GetWindowLongW(hwnd, GWL_EXSTYLE)
         _SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED
                         | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+        # Rounded corners on Windows 11 (DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND)
+        pref = ctypes.c_int(2)
+        _DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
 
     def open_uri(uri: str) -> None:
         os.startfile(uri)

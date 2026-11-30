@@ -88,7 +88,7 @@ class ModeSwitchDaemon:
             if banner:
                 title = ("\u21a9  " if undo_layout is not None else "") + mode["name"]
                 first = "Undoing..." if undo_layout is not None else reason or "Switching..."
-                self.banner.show(title, first, PALETTE[index % len(PALETTE)], hold=True)
+                self.banner.show(title, first, config.mode_color(mode, index), hold=True)
             if reason:
                 log.info("auto-switch: %s", reason)
             result = Switcher(self.cfg).apply(mode, prev, prev_windows, undo_layout=undo_layout,
@@ -173,7 +173,7 @@ class ModeSwitchDaemon:
     # ------------------------------------------------------------ tray icon
     def _icon_image(self):
         idx = self.current
-        color = PALETTE[idx % len(PALETTE)] if idx >= 0 else "#777777"
+        color = config.mode_color(self.modes[idx], idx) if 0 <= idx < len(self.modes) else "#777777"
         letter = (self.modes[idx]["name"][:1].upper() if 0 <= idx < len(self.modes) else "M") or "M"
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)

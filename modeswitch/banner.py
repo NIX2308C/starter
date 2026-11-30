@@ -89,9 +89,10 @@ class Banner:
         self.hide_job = self.win.after(int(seconds * 1000), self._hide)
 
     def _show(self, title: str, subtitle: str, color: str, seconds: float, hold: bool) -> None:
-        from .theme import PALETTES, resolve
+        from .palettes import palette
         tk, s = self.tk, self.scale
-        p = PALETTES[resolve(self.theme_getter())]
+        pal = palette(self.theme_getter())
+        p = {"panel": pal["card"], "fg": pal["text"], "muted": pal["muted"]}
         if self.win is not None:
             self.win.destroy()
         self.anim_id += 1

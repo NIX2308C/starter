@@ -30,12 +30,13 @@ jobs:
         run: |
           python -m modeswitch windows
           python -c "from modeswitch import winapi, catalog; print(sorted(winapi.running_exes())[:10]); print(catalog.list_browsers())"
+          python -c "import modeswitch.editor, modeswitch.dialogs, modeswitch.style; print('editor imports OK')"
 
       - name: Build exe
         run: |
           python packaging/make_icon.py
           python -m PyInstaller --noconfirm --clean --onefile --windowed --name ModeSwitch `
-            --icon packaging/ModeSwitch.ico --paths . --hidden-import pystray._win32 `
+            --icon packaging/ModeSwitch.ico --paths . --hidden-import pystray._win32 --collect-data customtkinter `
             --collect-submodules modeswitch packaging/entry.py
 
       - name: Build installer

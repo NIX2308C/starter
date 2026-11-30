@@ -1,259 +1,92 @@
-"""Tkinter editor: modes, apps, wallpapers and the drag-and-drop window layout."""
+"""The ModeSwitch editor: a rail of modes, a sidebar of sections and a content area."""
 from __future__ import annotations
 
 import copy
+import json
 import logging
+import ntpath
 import os
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox
 
-from . import config, theme, wallpaper, winapi
-from .dialogs import InstalledAppPicker, ProgramPicker, TimeDialog, WebsitesDialog
-from .geometry import monitor_for_rect, rect_to_fraction
+import customtkinter as ctk
+
+from . import __version__, config, style, ui, wallpaper, winapi
+from .config import MODE_COLORS, mode_color
+from .dialogs import (InstalledAppPicker, ProgramPicker, TimeDialog, WallpaperPicker, WebsitesDialog,
+                      WindowPicker, ask_text, record_hotkey)
+from .geometry import monitor_for_rect, rect_to_fraction, resolve_monitor
 from .hotkeys import normalize_hotkey
 from .layout_canvas import LayoutCanvas
+from .style import (NavItem, RailIcon, Tooltip, button, card, entry, font, label, option_menu,
+                    segmented, switch, textbox)
 from .switcher import OpenedWindow, Switcher, window_matches
-from .ui import ScrollText, fix_treeview_rows, init_scaling, px
-from . import ui
 
 log = logging.getLogger(__name__)
 
-try:
-    import keyboard
-except Exception:  # noqa: BLE001 - keyboard needs root on Linux, etc.
-    keyboard = None
-
-try:
-    from PIL import Image, ImageTk
-except ImportError:
-    Image = ImageTk = None
-
-DND_LABELS = list(config.DND_CHOICES.values())
-DND_KEYS = list(config.DND_CHOICES.keys())
-STATE_LABELS = ["normal", "maximized", "minimized"]
-
-
-# ===================================================================== small helpers
-_TK_KEYS = {"prior": "page up", "next": "page down", "return": "enter", "escape": "esc",
-            "caps_lock": "caps lock", "scroll_lock": "scroll lock", "num_lock": "num lock",
-            "back_space": "backspace", "backspace": "backspace", "minus": "-", "equal": "=",
-            "comma": ",", "period": ".", "slash": "/", "backslash": "\\", "semicolon": ";",
-            "apostrophe": "'", "grave": "`", "bracketleft": "[", "bracketright": "]"}
+SECTIONS = [
+    ("apps", "▦", "Apps & layout", "Which apps open, in what order, and where each window goes."),
+    ("wallpaper", "◩", "Wallpaper", "Wallpaper Engine wallpapers or playlists for this mode."),
+    ("notify", "◉", "Notifications", "Do Not Disturb while this mode is on."),
+    ("auto", "↻", "Auto-switch", "Switch to this mode by itself - at set times, or when a program starts."),
+    ("enter", "→", "When entering", "Extra things to do when this mode starts."),
+    ("leave", "←", "When leaving", "What happens when you switch away from this mode."),
+    ("mode", "⚙", "Mode settings", "Name, colour, hotkey and order of this mode."),
+]
+SETTINGS_PAGES = [("hotkeys", "Hotkeys"), ("appearance", "Appearance"), ("behavior", "Behavior"),
+                  ("wallpaper", "Wallpaper Engine"), ("about", "About")]
+DND_OPTIONS = [
+    ("unchanged", "Don't change", "Leave notifications however they are."),
+    ("off", "Off", "All notifications show as normal."),
+    ("priority", "Priority only", "Only apps in your Windows priority list get through - e.g. Discord."),
+    ("alarms", "Silence everything", "Nothing gets through except alarms."),
+]
+STATE_NAMES = {"normal": "Normal", "maximized": "Maximized", "minimized": "Minimized"}
 
 
-def record_hotkey(root: tk.Misc, callback) -> None:
-    """Popup that captures a key combination and passes it (keyboard-library syntax) on."""
-    top = tk.Toplevel(root)
-    top.title("Record hotkey")
-    top.transient(root)
-    top.resizable(False, False)
-    ttk.Label(top, text="Press the key combination now...\n(Esc to cancel)", padding=20,
-              justify="center").pack()
-    theme.style_window(top)
-    top.grab_set()
-    top.focus_force()
-
-    def done(combo):
-        try:
-            combo = normalize_hotkey(combo) if combo else combo
-        except ValueError:
-            pass
-        try:
-            top.grab_release()
-            top.destroy()
-        except tk.TclError:
-            pass
-        if combo:
-            callback(combo)
-
-    if keyboard is not None and sys.platform == "win32":
-        def worker():
-            try:
-                combo = keyboard.read_hotkey(suppress=False)
-            except Exception:
-                combo = ""
-            root.after(0, lambda: done("" if combo == "esc" else combo))
-        threading.Thread(target=worker, daemon=True).start()
-        return
-
-    def on_key(e):
-        ks = e.keysym.lower()
-        if ks in ("shift_l", "shift_r", "control_l", "control_r", "alt_l", "alt_r",
-                  "super_l", "super_r", "win_l", "win_r", "meta_l", "meta_r"):
-            return
-        if ks == "escape":
-            done("")
-            return
-        mods = []
-        if e.state & 0x4:
-            mods.append("ctrl")
-        if e.state & (0x20000 if sys.platform == "win32" else 0x8):
-            mods.append("alt")
-        if e.state & 0x1:
-            mods.append("shift")
-        if e.state & 0x40:
-            mods.append("windows")
-        done("+".join(mods + [_TK_KEYS.get(ks, ks)]))
-    top.bind("<KeyPress>", on_key)
+def initials(name: str) -> str:
+    words = [w for w in name.replace("-", " ").split() if w]
+    if not words:
+        return "?"
+    if len(words) == 1:
+        return words[0][:2].capitalize() if len(words[0]) > 1 else words[0].upper()
+    return (words[0][0] + words[1][0]).upper()
 
 
-def labeled(parent, text, row, widget, col=0, **grid):
-    ttk.Label(parent, text=text).grid(row=row, column=col, sticky="w", padx=(0, 6), pady=2)
-    grid.setdefault("sticky", "ew")
-    widget.grid(row=row, column=col + 1, pady=2, **grid)
-    return widget
+def pretty_hotkey(combo: str) -> str:
+    return " + ".join(k.capitalize() for k in combo.split("+")) if combo else ""
 
 
-# ===================================================================== dialogs
-class WindowPicker(tk.Toplevel):
-    """Lists the currently open windows so an app can be added from one."""
-
-    def __init__(self, master, on_pick):
-        super().__init__(master)
-        self.title("Add from an open window")
-        self.geometry(f"{px(720)}x{px(420)}")
-        self.transient(master)
-        self.on_pick = on_pick
-        ttk.Label(self, text="Pick a window that is open right now. Its program, and its current "
-                             "position, are copied into the mode.", padding=(10, 8)).pack(anchor="w")
-        frame = ttk.Frame(self, padding=(10, 0))
-        frame.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(frame, columns=("title", "exe"), show="headings", selectmode="extended")
-        self.tree.heading("title", text="Window title")
-        self.tree.heading("exe", text="Program")
-        self.tree.column("title", width=px(480))
-        self.tree.column("exe", width=px(180))
-        sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        self.windows = sorted(winapi.list_windows(), key=lambda w: (w.exe.lower(), w.title.lower()))
-        for i, w in enumerate(self.windows):
-            self.tree.insert("", "end", iid=str(i), values=(w.title, w.exe))
-        self.tree.bind("<Double-1>", lambda e: self.ok())
-        btns = ttk.Frame(self, padding=10)
-        btns.pack(fill="x")
-        ttk.Button(btns, text="Add selected", command=self.ok).pack(side="right")
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=6)
-        theme.style_window(self)
-
-    def ok(self):
-        picked = [self.windows[int(i)] for i in self.tree.selection()]
-        if picked:
-            self.on_pick(picked)
-        self.destroy()
-
-
-class WallpaperPicker(tk.Toplevel):
-    """Browse installed Wallpaper Engine wallpapers (Workshop + own projects)."""
-
-    def __init__(self, master, we_exe: str, monitors, on_pick):
-        super().__init__(master)
-        self.title("Choose a wallpaper")
-        self.geometry(f"{px(780)}x{px(480)}")
-        self.transient(master)
-        self.on_pick = on_pick
-        self.items = wallpaper.list_wallpapers(we_exe)
-        self._photo = None
-
-        top = ttk.Frame(self, padding=10)
-        top.pack(fill="x")
-        ttk.Label(top, text="Search:").pack(side="left")
-        self.query = tk.StringVar()
-        self.query.trace_add("write", lambda *_: self.fill())
-        ttk.Entry(top, textvariable=self.query, width=30).pack(side="left", padx=6)
-        ttk.Label(top, text="Monitor:").pack(side="left", padx=(16, 4))
-        self.mon_values = ["Let Wallpaper Engine decide"] + [
-            f"Wallpaper Engine monitor {i} ({m.label})" for i, m in enumerate(monitors)]
-        self.mon = ttk.Combobox(top, values=self.mon_values, state="readonly", width=44)
-        self.mon.current(0)
-        self.mon.pack(side="left")
-
-        body = ttk.Frame(self, padding=(10, 0))
-        body.pack(fill="both", expand=True)
-        self.lb = tk.Listbox(body, exportselection=False, activestyle="none")
-        sb = ttk.Scrollbar(body, orient="vertical", command=self.lb.yview)
-        self.lb.configure(yscrollcommand=sb.set)
-        self.lb.pack(side="left", fill="both", expand=True)
-        sb.pack(side="left", fill="y")
-        self.preview = ttk.Label(body, text="", width=40, anchor="center")
-        self.preview.pack(side="left", fill="both", padx=10)
-        self.lb.bind("<<ListboxSelect>>", lambda e: self.show_preview())
-        self.lb.bind("<Double-1>", lambda e: self.ok())
-
-        btns = ttk.Frame(self, padding=10)
-        btns.pack(fill="x")
-        ttk.Button(btns, text="Use wallpaper", command=self.ok).pack(side="right")
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=6)
-        if not self.items:
-            ttk.Label(btns, text="No wallpapers found - check the Wallpaper Engine path, or use "
-                                 "'Add file...' instead.", style="Warn.TLabel").pack(side="left")
-        self.fill()
-        theme.style_window(self)
-
-    def fill(self):
-        q = self.query.get().lower()
-        self.shown = [it for it in self.items if q in it.title.lower()]
-        self.lb.delete(0, "end")
-        for it in self.shown:
-            self.lb.insert("end", it.title)
-
-    def show_preview(self):
-        sel = self.lb.curselection()
-        if not sel:
-            return
-        it = self.shown[sel[0]]
-        self._photo = None
-        if it.preview and os.path.isfile(it.preview):
-            try:
-                if Image is not None:
-                    img = Image.open(it.preview)
-                    img.thumbnail((px(300), px(300)))
-                    self._photo = ImageTk.PhotoImage(img)
-                elif it.preview.lower().endswith((".png", ".gif")):
-                    self._photo = tk.PhotoImage(file=it.preview)
-            except Exception:
-                self._photo = None
-        self.preview.configure(image=self._photo or "", text="" if self._photo else it.title)
-
-    def ok(self):
-        sel = self.lb.curselection()
-        if sel:
-            it = self.shown[sel[0]]
-            self.on_pick({"type": "wallpaper", "value": it.file, "monitor": self.mon.current() - 1})
-        self.destroy()
-
-
-# ===================================================================== main window
 class Editor:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: ctk.CTk):
         self.root = root
         self.cfg = config.load()
         self.monitors = winapi.get_monitors()
         self.mi = 0 if self.cfg["modes"] else -1
-        self.ai = -1
-        self._loading = False
+        self.ai = 0 if self.mode and self.mode["apps"] else -1
+        self.section = "apps"
+        self.settings_open = False
+        self.settings_page = "hotkeys"
         self.dirty = False
+        self.unsaved = None
+        self.autostart = winapi.get_autostart()
+        if not self.cfg.get("wallpaper_engine_path"):
+            self.cfg["wallpaper_engine_path"] = wallpaper.find_wallpaper_engine()
 
+        ui.init_scaling(root)
         root.title("ModeSwitch")
-        init_scaling(root)
-        self.palette = theme.apply(root, self.cfg.get("theme", "system"))
-        fix_treeview_rows(root)
-        # Fit the window to the screen (at 175% a fixed pixel size would be tiny or too big).
-        w = min(px(1360), int(root.winfo_screenwidth() * 0.92))
-        h = min(px(840), int(root.winfo_screenheight() * 0.88))
+        w = min(1360, int(root.winfo_screenwidth() / max(ui.SCALE, 1) * 0.92))
+        h = min(860, int(root.winfo_screenheight() / max(ui.SCALE, 1) * 0.88))
         root.geometry(f"{w}x{h}")
-        root.minsize(min(px(1100), w), min(px(660), h))
-        self._build()
-        self.refresh_modes()
-        self.select_mode(self.mi)
-        theme.style_window(root)
+        root.minsize(1080, 640)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
-        root.bind_all("<Control-s>", lambda e: self.save())
+        root.bind("<Control-s>", lambda e: self.save())
+        root.bind("<Escape>", lambda e: self.close_settings() if self.settings_open else None)
+        self.build()
 
-    # ---------------------------------------------------------------- properties
+    # ================================================================== state helpers
     @property
     def mode(self) -> dict | None:
         return self.cfg["modes"][self.mi] if 0 <= self.mi < len(self.cfg["modes"]) else None
@@ -263,407 +96,620 @@ class Editor:
         m = self.mode
         return m["apps"][self.ai] if m and 0 <= self.ai < len(m["apps"]) else None
 
-    def mark_dirty(self):
-        if not self._loading and not self.dirty:
+    def changed(self, rerender: str = "") -> None:
+        """Something in self.cfg changed: show the unsaved bar and optionally re-render parts."""
+        if not self.dirty:
             self.dirty = True
-            self.root.title("ModeSwitch *")
+            self.root.title("ModeSwitch • unsaved changes")
+            self.show_unsaved_bar()
+        if self.settings_open:
+            return
+        if "rail" in rerender:
+            self.render_rail()
+        if "side" in rerender:
+            self.render_sidebar()
+        if "main" in rerender:
+            self.render_main()
 
-    def status(self, text: str):
-        self.status_var.set(text)
+    # ================================================================== skeleton
+    def build(self) -> None:
+        for w in self.root.winfo_children():
+            w.destroy()
+        self.unsaved = None
+        self.pal = p = style.palette(self.cfg.get("theme", "system"))
+        ctk.set_appearance_mode(p["name"])
+        self.root.configure(fg_color=p["main"])
+        self.root.after(20, lambda: style.dark_titlebar(self.root, p))
+        if self.settings_open:
+            self.build_settings()
+            return
+        self.rail = tk.Frame(self.root, bg=p["rail"], width=int(72 * ui.SCALE))
+        self.rail.pack(side="left", fill="y")
+        self.rail.pack_propagate(False)
+        self.side = ctk.CTkFrame(self.root, fg_color=p["side"], corner_radius=0, width=250)
+        self.side.pack(side="left", fill="y")
+        self.side.pack_propagate(False)
+        self.main = ctk.CTkFrame(self.root, fg_color=p["main"], corner_radius=0)
+        self.main.pack(side="left", fill="both", expand=True)
+        self.render_rail()
+        self.render_sidebar()
+        self.render_main()
+        if self.dirty:
+            self.show_unsaved_bar()
 
-    # ---------------------------------------------------------------- layout
-    def _build(self):
-        bar = ttk.Frame(self.root, padding=(10, 8))
-        bar.pack(fill="x")
-        ttk.Button(bar, text="Save  (Ctrl+S)", command=self.save).pack(side="left")
-        ttk.Button(bar, text="Test this mode now", command=self.test_mode).pack(side="left", padx=6)
-        ttk.Button(bar, text="Arrange open windows only", command=lambda: self.test_mode(False)).pack(side="left")
-        ttk.Button(bar, text="Re-detect monitors", command=self.redetect).pack(side="left", padx=6)
-        self.status_var = tk.StringVar(value=f"Config: {config.config_path()}")
-        ttk.Label(bar, textvariable=self.status_var, style="Muted.TLabel").pack(side="right")
+    # ------------------------------------------------------------------ rail
+    def render_rail(self) -> None:
+        p = self.pal
+        for w in self.rail.winfo_children():
+            w.destroy()
+        tk.Frame(self.rail, bg=p["rail"], height=8).pack()
+        self.rail_icons = []
+        for i, m in enumerate(self.cfg["modes"]):
+            hk = config.effective_mode_hotkey(self.cfg, i)
+            tip = m["name"] + (f"   ({pretty_hotkey(hk)})" if hk else "")
+            icon = RailIcon(self.rail, p, ui.SCALE, initials(m["name"]), mode_color(m, i),
+                            lambda i=i: self.select_mode(i), tooltip=tip)
+            icon.set_selected(i == self.mi)
+            icon.pack()
+            self.rail_icons.append(icon)
+        tk.Frame(self.rail, bg=p["select"], height=2, width=int(32 * ui.SCALE)).pack(pady=6)
+        RailIcon(self.rail, p, ui.SCALE, "+", p["green"], self.add_mode, tooltip="Add a mode",
+                 kind="add").pack()
+        RailIcon(self.rail, p, ui.SCALE, "⚙", p["accent"], self.open_settings, tooltip="Settings",
+                 kind="settings").pack(side="bottom", pady=(0, 8))
 
-        body = ttk.Frame(self.root)
-        body.pack(fill="both", expand=True, padx=10, pady=(0, 10))
-        left = ttk.Frame(body, width=px(280))
+    # ------------------------------------------------------------------ sidebar
+    def render_sidebar(self) -> None:
+        p = self.pal
+        for w in self.side.winfo_children():
+            w.destroy()
+        head = ctk.CTkFrame(self.side, fg_color="transparent", height=52)
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        m = self.mode
+        self.side_title = label(head, p, m["name"] if m else "No modes yet", "head")
+        self.side_title.pack(side="left", padx=16)
+        if m:
+            hk = config.effective_mode_hotkey(self.cfg, self.mi)
+            if hk:
+                ctk.CTkLabel(head, text=pretty_hotkey(hk).replace(" + ", "+"), font=font(10, "bold"),
+                             fg_color=p["rail"], text_color=p["muted"], corner_radius=4,
+                             height=20).pack(side="right", padx=12)
+        tk.Frame(self.side, bg=p["divider"], height=2).pack(fill="x")
+
+        # bottom status panel
+        panel_bg = p["rail"] if p["name"] == "dark" else p["card_hover"]
+        panel = tk.Frame(self.side, bg=panel_bg, height=int(64 * ui.SCALE))
+        panel.pack(fill="x", side="bottom")
+        panel.pack_propagate(False)
+        running = winapi.background_app_running()
+        d = int(12 * ui.SCALE)
+        dot = tk.Canvas(panel, width=d + 2, height=d + 2, highlightthickness=0, bg=panel_bg)
+        dot.create_oval(1, 1, d, d, fill=p["green"] if running else p["faint"], outline="")
+        dot.pack(side="left", padx=(14, 8))
+        txt = ctk.CTkFrame(panel, fg_color=panel_bg)
+        txt.pack(side="left", fill="x", expand=True)
+        label(txt, p, "ModeSwitch", font=font(13, "bold"), fg_color=panel_bg).pack(anchor="w")
+        label(txt, p, "Running in the tray" if running else "Not running - Save starts it", "faint",
+              fg_color=panel_bg).pack(anchor="w")
+        test = button(panel, p, "▶", lambda: self.test_mode(True), "secondary", width=36,
+                      bg_color=panel_bg)
+        test.pack(side="right", padx=(0, 12))
+        Tooltip(test, lambda: "Test this mode now", p)
+
+        nav = ctk.CTkFrame(self.side, fg_color="transparent")
+        nav.pack(fill="both", expand=True, padx=8, pady=(14, 0))
+        label(nav, p, "THIS MODE", "caps").pack(fill="x", padx=8, pady=(0, 4))
+        self.nav_items = {}
+        for key, icon, text, _ in SECTIONS:
+            item = NavItem(nav, p, icon, text, lambda k=key: self.select_section(k))
+            item.pack(fill="x", pady=1)
+            item.set_selected(key == self.section)
+            self.nav_items[key] = item
+
+    def select_section(self, key: str) -> None:
+        self.section = key
+        for k, item in self.nav_items.items():
+            item.set_selected(k == key)
+        self.render_main()
+
+    def select_mode(self, i: int) -> None:
+        self.mi = i
+        self.ai = 0 if self.mode and self.mode["apps"] else -1
+        for n, icon in enumerate(self.rail_icons):
+            icon.set_selected(n == i)
+        self.render_sidebar()
+        self.render_main()
+
+    # ------------------------------------------------------------------ main area
+    def render_main(self) -> None:
+        p = self.pal
+        for w in self.main.winfo_children():
+            if w is not self.unsaved:
+                w.destroy()
+        key, _, title, desc = next(s for s in SECTIONS if s[0] == self.section)
+        head = ctk.CTkFrame(self.main, fg_color="transparent", height=52)
+        head.pack(fill="x")
+        head.pack_propagate(False)
+        label(head, p, title, "head").pack(side="left", padx=(20, 10))
+        tk.Frame(head, bg=p["border"], width=1, height=24).pack(side="left", pady=14)
+        label(head, p, desc, "muted").pack(side="left", padx=10)
+        self.head_actions = ctk.CTkFrame(head, fg_color="transparent")
+        self.head_actions.pack(side="right", padx=12)
+        tk.Frame(self.main, bg=p["divider"], height=2).pack(fill="x")
+        if not self.mode:
+            body = ctk.CTkFrame(self.main, fg_color="transparent")
+            body.pack(fill="both", expand=True)
+            label(body, p, "No modes yet", "title", anchor="center").pack(pady=(120, 6))
+            label(body, p, "Click the + on the left to make your first mode.", "muted", anchor="center").pack()
+            return
+        if key == "apps":
+            self.render_apps()
+        else:
+            body = ctk.CTkScrollableFrame(self.main, fg_color=p["main"], scrollbar_button_color=p["select"],
+                                          scrollbar_button_hover_color=p["faint"])
+            body.pack(fill="both", expand=True, padx=(20, 8), pady=(16, 80 if self.dirty else 16))
+            getattr(self, f"render_{key}")(body)
+        if self.unsaved is not None:
+            self.unsaved.lift()
+
+    # ------------------------------------------------------------------ unsaved bar
+    def show_unsaved_bar(self) -> None:
+        p = self.pal
+        host = self.settings_content_host if self.settings_open else self.main
+        if self.unsaved is not None and self.unsaved.winfo_exists():
+            self.unsaved.lift()
+            return
+        bar = ctk.CTkFrame(host, fg_color=p["banner_bar"], corner_radius=10, height=56)
+        label(bar, p, "Careful — you have unsaved changes!", font=font(13, "bold"),
+              text_color="#f2f3f5").pack(side="left", padx=16)
+        button(bar, p, "Save changes", self.save, "success", width=120).pack(side="right", padx=(6, 12), pady=10)
+        ctk.CTkButton(bar, text="Reset", command=self.reset, fg_color="transparent", hover=False,
+                      text_color="#f2f3f5", font=font(13), width=60).pack(side="right")
+        bar.place(relx=0.5, rely=1.0, y=-14, anchor="s", relwidth=0.94)
+        self.unsaved = bar
+
+    def hide_unsaved_bar(self) -> None:
+        if self.unsaved is not None:
+            try:
+                self.unsaved.destroy()
+            except tk.TclError:
+                pass
+        self.unsaved = None
+
+    # ================================================================== sections
+    # ------------------------------------------------------------------ apps & layout
+    def render_apps(self) -> None:
+        p = self.pal
+        button(self.head_actions, p, "Arrange open windows", lambda: self.test_mode(False), "secondary",
+               width=170).pack(side="right")
+        body = ctk.CTkFrame(self.main, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=(16, 80 if self.dirty else 16))
+        left = ctk.CTkScrollableFrame(body, fg_color=p["main"], width=360, scrollbar_button_color=p["select"],
+                                      scrollbar_button_hover_color=p["faint"])
         left.pack(side="left", fill="y")
-        left.pack_propagate(False)
-        right = ttk.Frame(body)
-        right.pack(side="left", fill="both", expand=True, padx=(10, 0))
-        self._build_left(left)
-        self._build_right(right)
+        right = ctk.CTkFrame(body, fg_color="transparent")
+        right.pack(side="left", fill="both", expand=True, padx=(16, 0))
 
-    def _build_left(self, left):
-        modes = ttk.LabelFrame(left, text="Modes (hotkey cycles top to bottom)", padding=8)
-        modes.pack(fill="both", expand=True)
-        lbf = ttk.Frame(modes)
-        lbf.pack(fill="both", expand=True)
-        self.modes_lb = tk.Listbox(lbf, exportselection=False, height=8, activestyle="none",
-                                   font=("Segoe UI", 11))
-        msb = ttk.Scrollbar(lbf, orient="vertical", command=self.modes_lb.yview)
-        self.modes_lb.configure(yscrollcommand=msb.set)
-        self.modes_lb.pack(side="left", fill="both", expand=True)
-        msb.pack(side="right", fill="y")
-        self.modes_lb.bind("<<ListboxSelect>>", lambda e: self._on_mode_pick())
-        row = ttk.Frame(modes)
-        row.pack(fill="x", pady=(6, 0))
-        buttons = (("Add", self.add_mode), ("Duplicate", self.dup_mode), ("Delete", self.del_mode),
-                   ("Move up", lambda: self.move_mode(-1)), ("Move down", lambda: self.move_mode(1)))
-        for n, (text, cmd) in enumerate(buttons):
-            ttk.Button(row, text=text, command=cmd).grid(row=n // 3, column=n % 3, sticky="ew", padx=1, pady=1)
-        for c in range(3):
-            row.columnconfigure(c, weight=1)
+        lst = card(left, p, "Apps · opened in this order")
+        apps = self.mode["apps"]
+        if not apps:
+            label(lst, p, "No apps yet. Add the apps this mode should open.", "faint").pack(anchor="w", pady=(0, 8))
+        for i, a in enumerate(apps):
+            self._app_row(lst, i, a)
+        add = button(lst, p, "+  Add app", None, "primary")
+        add.configure(command=lambda: self._add_menu(add))
+        add.pack(fill="x", pady=(8, 0))
+        if self.app:
+            self._app_form(left)
 
-        g = ttk.LabelFrame(left, text="Settings", padding=8)
-        g.pack(fill="x", pady=(10, 0))
-        g.columnconfigure(1, weight=1)
-        self.hotkey_var = self._global_var("hotkey")
-        self.prev_hotkey_var = self._global_var("previous_hotkey")
-        self.we_var = self._global_var("wallpaper_engine_path")
-        r = 0
-        for label, var in (("Next mode hotkey", self.hotkey_var), ("Previous mode hotkey", self.prev_hotkey_var)):
-            ttk.Label(g, text=label).grid(row=r, column=0, columnspan=2, sticky="w")
-            r += 1
-            ttk.Entry(g, textvariable=var).grid(row=r, column=0, columnspan=2, sticky="ew")
-            ttk.Button(g, text="Record", width=7,
-                       command=lambda v=var: record_hotkey(self.root, v.set)).grid(row=r, column=2, padx=(4, 0))
-            r += 1
-        ttk.Label(g, text="Wallpaper Engine (wallpaper64.exe)").grid(row=r, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        r += 1
-        ttk.Entry(g, textvariable=self.we_var).grid(row=r, column=0, columnspan=2, sticky="ew")
-        ttk.Button(g, text="...", width=3, command=self.browse_we).grid(row=r, column=2, padx=(4, 0))
-        r += 1
-        if not self.we_var.get():
-            found = wallpaper.find_wallpaper_engine()
-            if found:
-                self._loading = True
-                self.we_var.set(found)
-                self._loading = False
-                self.cfg["wallpaper_engine_path"] = found
-        ttk.Label(g, text="Theme").grid(row=r, column=0, sticky="w", pady=(6, 0))
-        self.theme_cb = ttk.Combobox(g, state="readonly", values=list(config.THEMES.values()), width=14)
-        self.theme_cb.current(list(config.THEMES).index(self.cfg.get("theme", "system")))
-        self.theme_cb.bind("<<ComboboxSelected>>", lambda e: self._on_theme_pick())
-        self.theme_cb.grid(row=r, column=1, columnspan=2, sticky="ew", pady=(6, 0))
-        r += 1
-        for key, text in (("number_hotkeys", "Ctrl+Alt+Shift+1-9 jump to modes 1-9"),
-                          ("show_banner", "Show a banner when switching"),
-                          ("quit_tray_apps", "Fully quit apps that hide in the tray")):
-            var = tk.BooleanVar(value=bool(self.cfg.get(key, True)))
-            var.trace_add("write", lambda *_a, k=key, v=var: self._set_global(k, v.get()))
-            ttk.Checkbutton(g, text=text, variable=var).grid(row=r, column=0, columnspan=3, sticky="w")
-            r += 1
-        self.autostart_var = tk.BooleanVar(value=winapi.get_autostart())
-        ttk.Checkbutton(g, text="Start ModeSwitch with Windows", variable=self.autostart_var,
-                        command=self.mark_dirty).grid(row=r, column=0, columnspan=3, sticky="w")
-
-    def _build_right(self, right):
-        head = ttk.Frame(right)
-        head.pack(fill="x", pady=(0, 6))
-        self.name_var = self._mode_var("name", on_change=self.refresh_modes)
-        self.mode_hotkey_var = self._mode_var("hotkey")
-        ttk.Label(head, text="Mode name").pack(side="left")
-        ttk.Entry(head, textvariable=self.name_var, width=20, font=("Segoe UI", 11)).pack(side="left", padx=6)
-        ttk.Label(head, text="Jump-to hotkey").pack(side="left", padx=(16, 4))
-        ttk.Entry(head, textvariable=self.mode_hotkey_var, width=16).pack(side="left")
-        ttk.Button(head, text="Record", command=lambda: record_hotkey(self.root, self.mode_hotkey_var.set)).pack(side="left", padx=4)
-        self.jump_hint = tk.StringVar()
-        ttk.Label(head, textvariable=self.jump_hint, style="Muted.TLabel").pack(side="left", padx=6)
-        self.mode_hotkey_var.trace_add("write", lambda *_: self.update_jump_hint())
-
-        nb = ttk.Notebook(right)
-        nb.pack(fill="both", expand=True)
-        t1, t2, t3, t4 = (ttk.Frame(nb, padding=8) for _ in range(4))
-        nb.add(t1, text="  Apps & layout  ")
-        nb.add(t2, text="  Wallpaper & Do Not Disturb  ")
-        nb.add(t3, text="  Auto-switch  ")
-        nb.add(t4, text="  Extras & Alexa  ")
-        self.notebook = nb
-        self._build_apps_tab(t1)
-        self._build_wallpaper_tab(t2)
-        self._build_auto_tab(t3)
-        self._build_extras_tab(t4)
-
-    def _build_apps_tab(self, tab):
-        side = ttk.Frame(tab, width=px(390))
-        side.pack(side="left", fill="y")
-        side.pack_propagate(False)
-        main = ttk.Frame(tab)
-        main.pack(side="left", fill="both", expand=True, padx=(10, 0))
-
-        lf = ttk.LabelFrame(side, text="Apps (opened in this order)", padding=6)
-        lf.pack(fill="both", expand=True)
-        alf = ttk.Frame(lf)
-        alf.pack(fill="both", expand=True)
-        self.apps_lb = tk.Listbox(alf, exportselection=False, height=5, activestyle="none")
-        asb = ttk.Scrollbar(alf, orient="vertical", command=self.apps_lb.yview)
-        self.apps_lb.configure(yscrollcommand=asb.set)
-        self.apps_lb.pack(side="left", fill="both", expand=True)
-        asb.pack(side="right", fill="y")
-        self.apps_lb.bind("<<ListboxSelect>>", lambda e: self._on_app_pick())
-        row = ttk.Frame(lf)
-        row.pack(fill="x", pady=(4, 0))
-        adds = (("Add installed app...", self.add_app_installed), ("Add websites...", self.add_websites),
-                ("Add open window...", self.add_app_window), ("Add program file...", self.add_app_file))
-        for n, (text, cmd) in enumerate(adds):
-            ttk.Button(row, text=text, command=cmd).grid(row=n // 2, column=n % 2, sticky="ew", padx=1, pady=1)
-        row.columnconfigure(0, weight=1)
-        row.columnconfigure(1, weight=1)
-        row2 = ttk.Frame(lf)
-        row2.pack(fill="x", pady=(4, 0))
-        ttk.Button(row2, text="Remove", command=self.del_app).pack(side="left")
-        ttk.Button(row2, text="Up", width=5, command=lambda: self.move_app(-1)).pack(side="left", padx=4)
-        ttk.Button(row2, text="Down", width=5, command=lambda: self.move_app(1)).pack(side="left")
-
-        f = ttk.LabelFrame(side, text="Selected app", padding=6)
-        f.pack(fill="x", pady=(8, 0))
-        f.columnconfigure(1, weight=1)
-        self.app_vars: dict[str, tk.Variable] = {}
-        self.app_widgets: list[tk.Widget] = []
-
-        def entry(key, label, r, browse=None):
-            var = self._app_var(key)
-            e = labeled(f, label, r, ttk.Entry(f, textvariable=var))
-            self.app_widgets.append(e)
-            if browse:
-                b = ttk.Button(f, text="...", width=3, command=browse)
-                b.grid(row=r, column=2, padx=(4, 0))
-                self.app_widgets.append(b)
-            return var
-
-        entry("name", "Name", 0)
-        entry("path", "Program", 1, browse=self.browse_app_path)
-        self.sites_var = tk.StringVar()
-        sites = ttk.Frame(f)
-        labeled(f, "Websites", 2, sites)
-        ttk.Label(sites, textvariable=self.sites_var).pack(side="left")
-        b = ttk.Button(sites, text="Edit...", command=self.edit_websites)
-        b.pack(side="right")
-        self.app_widgets.append(b)
-        entry("args", "Arguments", 3)
-        entry("match_exe", "Window exe", 4)
-        entry("match_title", "Title contains", 5)
-
-        self.mon_cb = labeled(f, "Monitor", 6, ttk.Combobox(f, state="readonly"))
-        self.mon_cb.bind("<<ComboboxSelected>>", lambda e: self._on_monitor_pick())
-        self.state_cb = labeled(f, "Window", 7, ttk.Combobox(f, state="readonly", values=STATE_LABELS))
-        self.state_cb.bind("<<ComboboxSelected>>", lambda e: self._on_state_pick())
-        self.app_widgets += [self.mon_cb, self.state_cb]
-
-        pos = ttk.Frame(f)
-        pos.grid(row=8, column=0, columnspan=3, sticky="w", pady=2)
-        ttk.Label(pos, text="Position %").pack(side="left", padx=(0, 6))
-        self.pos_vars = {}
-        for k in ("x", "y", "w", "h"):
-            ttk.Label(pos, text=k.upper()).pack(side="left")
-            var = tk.StringVar()
-            var.trace_add("write", lambda *_a, k=k: self._on_pos_edit(k))
-            sp = ttk.Spinbox(pos, from_=0, to=100, increment=1, width=5, textvariable=var)
-            sp.pack(side="left", padx=(2, 4))
-            self.pos_vars[k] = var
-            self.app_widgets.append(sp)
-
-        self.always_var = self._app_var("always_launch", tk.BooleanVar)
-        self.focus_var = self._app_var("focus", tk.BooleanVar)
-        checks = ttk.Frame(f)
-        checks.grid(row=9, column=0, columnspan=3, sticky="w")
-        cb1 = ttk.Checkbutton(checks, text="Always open a new window", variable=self.always_var)
-        cb1.pack(side="left")
-        cb2 = ttk.Checkbutton(checks, text="Focus it at the end", variable=self.focus_var)
-        cb2.pack(side="left", padx=(10, 0))
-        self.wait_var = self._app_var("wait_seconds")
-        self.max_wait_var = self._app_var("max_wait")
-        waits = ttk.Frame(f)
-        waits.grid(row=10, column=0, columnspan=3, sticky="w", pady=2)
-        ttk.Label(waits, text="Wait up to").pack(side="left")
-        sp = ttk.Spinbox(waits, from_=0, to=600, increment=10, textvariable=self.max_wait_var, width=4)
-        sp.pack(side="left", padx=4)
-        ttk.Label(waits, text="s (0 = auto)   then pause").pack(side="left")
-        sp2 = ttk.Spinbox(waits, from_=0, to=30, increment=0.5, textvariable=self.wait_var, width=4)
-        sp2.pack(side="left", padx=4)
-        ttk.Label(waits, text="s").pack(side="left")
-        self.app_widgets.append(sp2)
-        self.app_widgets += [cb1, cb2, sp]
-
-        top = ttk.Frame(main)
-        top.pack(fill="x")
-        ttk.Label(top, text="Drag to move  ·  drag edges to resize  ·  Shift = no snapping  ·  "
-                            "double-click = maximize  ·  right-click = presets", style="Muted.TLabel").pack(side="left")
-        self.canvas = LayoutCanvas(main, on_select=self._on_canvas_select, on_change=self._on_canvas_change,
-                                   grid=int(self.cfg.get("grid", 12)), scale=ui.SCALE)
-        self.canvas.pack(fill="both", expand=True, pady=6)
-        btm = ttk.Frame(main)
-        btm.pack(fill="x")
-        ttk.Button(btm, text="Copy positions from open windows", command=self.capture).pack(side="left")
-        ttk.Label(btm, text="  (arrange the real windows by hand, then press this)", style="Muted.TLabel").pack(side="left")
-
-    def _build_wallpaper_tab(self, tab):
-        d = ttk.LabelFrame(tab, text="Do Not Disturb", padding=8)
-        d.pack(fill="x")
-        self.dnd_cb = ttk.Combobox(d, state="readonly", values=DND_LABELS, width=46)
-        self.dnd_cb.pack(side="left")
-        self.dnd_cb.bind("<<ComboboxSelected>>", lambda e: self._on_dnd_pick())
-        ttk.Button(d, text="Choose which apps get through...", command=self.open_priority_settings
-                   ).pack(side="left", padx=8)
-        ttk.Label(tab, text="To let only Discord through: pick the 'priority list' option, press the button, and "
-                            "under 'Set priority notifications' add Discord.", style="Muted.TLabel",
-                  wraplength=px(900)).pack(anchor="w", pady=(4, 0))
-
-        w = ttk.LabelFrame(tab, text="Wallpaper Engine", padding=8)
-        w.pack(fill="both", expand=True, pady=(10, 0))
-        self.wp_tree = ttk.Treeview(w, columns=("monitor", "type", "value"), show="headings", height=8)
-        for col, text, width in (("monitor", "Monitor", 170), ("type", "Type", 90), ("value", "Wallpaper / playlist", 640)):
-            self.wp_tree.heading(col, text=text)
-            self.wp_tree.column(col, width=px(width), stretch=col == "value")
-        self.wp_tree.pack(fill="both", expand=True)
-        row = ttk.Frame(w)
-        row.pack(fill="x", pady=(6, 0))
-        ttk.Button(row, text="Add from library...", command=self.add_wallpaper_library).pack(side="left")
-        ttk.Button(row, text="Add file...", command=self.add_wallpaper_file).pack(side="left", padx=4)
-        ttk.Button(row, text="Add playlist...", command=self.add_wallpaper_playlist).pack(side="left")
-        ttk.Button(row, text="Change monitor...", command=self.edit_wallpaper_monitor).pack(side="left", padx=4)
-        ttk.Button(row, text="Remove", command=self.del_wallpaper).pack(side="left")
-        ttk.Label(w, text="Monitor numbers here are Wallpaper Engine's own (0 = its first monitor); they can "
-                          "differ from the numbers in the layout.", style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
-
-    def _build_extras_tab(self, tab):
-        cols = ttk.Frame(tab)
-        cols.pack(fill="both", expand=True)
-        cols.columnconfigure(0, weight=1, uniform="c")
-        cols.columnconfigure(1, weight=1, uniform="c")
-        enter = ttk.LabelFrame(cols, text="When entering this mode", padding=8)
-        leave = ttk.LabelFrame(cols, text="When leaving this mode", padding=8)
-        enter.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-        leave.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
-
-        def box(parent, label, height):
-            ttk.Label(parent, text=label, style="Muted.TLabel").pack(anchor="w", pady=(8, 2))
-            st = ScrollText(parent, height=height)
-            st.pack(fill="x")
-            return st
-
-        self.close_text = box(enter, "Close these programs (one exe per line, e.g. steam.exe)", 3)
-        self.cmd_text = box(enter, "Run commands (one per line, e.g. start https://music.youtube.com)", 3)
-        self.hook_text = box(enter, "Send web requests (one URL per line; 'POST url' for POST)", 3)
-
-        self.close_exit_var = self._mode_var("close_apps_on_exit", tk.BooleanVar)
-        ttk.Checkbutton(leave, text="Close the windows this mode opened\n(unless the next mode uses the same app)",
-                        variable=self.close_exit_var).pack(anchor="w")
-        self.leave_cmd_text = box(leave, "Run commands", 3)
-        self.leave_hook_text = box(leave, "Send web requests (e.g. a 'goodnight' Alexa routine)", 3)
-
-        row = ttk.Frame(tab)
-        row.pack(fill="x", pady=(10, 0))
-        ttk.Label(row, text="Web requests can start Alexa routines, IFTTT applets, Home Assistant scenes...",
-                  style="Muted.TLabel").pack(side="left")
-        ttk.Button(row, text="How to trigger Alexa", command=self.alexa_help).pack(side="right")
-        for st, key in ((self.close_text, "close_on_enter"), (self.cmd_text, "commands"),
-                        (self.hook_text, "webhooks"), (self.leave_cmd_text, "leave_commands"),
-                        (self.leave_hook_text, "leave_webhooks")):
-            st.text.bind("<KeyRelease>", lambda e, st=st, key=key: self._on_text(st, key))
-
-    def _build_auto_tab(self, tab):
-        ttk.Label(tab, text="Switch to this mode automatically. Turn it off any time from the tray icon "
-                            "('Pause auto-switching').", style="Muted.TLabel").pack(anchor="w")
-        t = ttk.LabelFrame(tab, text="At these times", padding=8)
-        t.pack(fill="x", pady=(8, 0))
-        self.times_tree = ttk.Treeview(t, columns=("time", "days"), show="headings", height=4)
-        self.times_tree.heading("time", text="Time")
-        self.times_tree.heading("days", text="Days")
-        self.times_tree.column("time", width=px(90), stretch=False)
-        self.times_tree.pack(side="left", fill="x", expand=True)
-        tb = ttk.Frame(t)
-        tb.pack(side="left", fill="y", padx=(8, 0))
-        ttk.Button(tb, text="Add time...", command=self.add_time).pack(fill="x")
-        ttk.Button(tb, text="Remove", command=self.del_time).pack(fill="x", pady=4)
-
-        a = ttk.LabelFrame(tab, text="When one of these programs starts", padding=8)
-        a.pack(fill="both", expand=True, pady=(10, 0))
-        row = ttk.Frame(a)
+        tools = ctk.CTkFrame(right, fg_color="transparent")
+        tools.pack(fill="x")
+        label(tools, p, "Drag to move · drag edges to resize · Shift: no snapping · "
+                        "double-click: maximize · right-click: presets", "faint").pack(side="left")
+        frame = ctk.CTkFrame(right, fg_color=p["card"], corner_radius=12)
+        frame.pack(fill="both", expand=True, pady=(8, 8))
+        self.canvas = LayoutCanvas(frame, on_select=self._on_canvas_select, on_change=self._on_canvas_change,
+                                   grid=int(self.cfg.get("grid", 12)), scale=ui.SCALE,
+                                   colors={**p, "main": p["card"]}, app_colors=config.PALETTE)
+        self.canvas.pack(fill="both", expand=True, padx=10, pady=10)
+        self.canvas.set_data(self.monitors, apps, self.ai)
+        # Re-render the list/form only once the mouse is released, so a drag isn't interrupted.
+        self._render_on_release = False
+        self.canvas.bind("<ButtonRelease-1>", self._canvas_released, add="+")
+        row = ctk.CTkFrame(right, fg_color="transparent")
         row.pack(fill="x")
-        ttk.Label(row, text="One program per line, e.g. steam.exe or VALORANT-Win64-Shipping.exe").pack(side="left")
-        ttk.Button(row, text="Pick a running program...", command=self.pick_trigger_program).pack(side="right")
-        self.auto_apps_text = ScrollText(a, height=5)
-        self.auto_apps_text.pack(fill="both", expand=True, pady=(4, 0))
-        self.auto_apps_text.text.bind("<KeyRelease>", lambda e: self._on_auto_apps())
-        self.return_var = tk.BooleanVar(value=True)
-        self.return_var.trace_add("write", lambda *_: self._on_return_toggle())
-        ttk.Checkbutton(a, text="Go back to the previous mode when that program closes",
-                        variable=self.return_var).pack(anchor="w", pady=(6, 0))
+        button(row, p, "Copy positions from open windows", self.capture, "secondary").pack(side="left")
+        button(row, p, "Re-detect monitors", self.redetect, "ghost", width=150).pack(side="right")
 
-    def update_jump_hint(self):
-        if not self.mode:
-            self.jump_hint.set("")
+    def _app_row(self, parent, i: int, a: dict) -> None:
+        p = self.pal
+        sel = i == self.ai
+        row = ctk.CTkFrame(parent, fg_color=p["select"] if sel else "transparent", corner_radius=6, height=46)
+        row.pack(fill="x", pady=1)
+        row.pack_propagate(False)
+        badge = ctk.CTkLabel(row, text=str(i + 1), width=28, height=28, corner_radius=8,
+                             fg_color=config.PALETTE[i % len(config.PALETTE)], text_color="#ffffff",
+                             font=font(12, "bold"))
+        badge.pack(side="left", padx=(8, 10))
+        txt = ctk.CTkFrame(row, fg_color="transparent")
+        txt.pack(side="left", fill="x", expand=True)
+        name = label(txt, p, a["name"] or "App", font=font(13, "bold"))
+        name.pack(anchor="w")
+        if a.get("urls"):
+            sub = f"{len(a['urls'])} website{'s' if len(a['urls']) != 1 else ''}"
+        else:
+            path = a.get("path", "")
+            sub = a.get("match_exe") or (path if "://" in path else ntpath.basename(path)) or "no program set"
+        if a.get("state") != "normal":
+            sub += f"  ·  {a['state']}"
+        small = label(txt, p, sub, "faint")
+        small.pack(anchor="w")
+        for w in (row, badge, txt, name, small):
+            w.bind("<Button-1>", lambda e, i=i: self._pick_app(i))
+            if not sel:
+                w.bind("<Enter>", lambda e, r=row: r.configure(fg_color=p["hover"]))
+                w.bind("<Leave>", lambda e, r=row: r.configure(fg_color="transparent"))
+
+    def _pick_app(self, i: int) -> None:
+        self.ai = i
+        self.render_main()
+
+    def _add_menu(self, anchor_widget) -> None:
+        p = self.pal
+        menu = tk.Menu(self.root, tearoff=False, bg=p["card"], fg=p["text"], activebackground=p["accent"],
+                       activeforeground="#ffffff", bd=0, font=(style.FAMILY, 11))
+        menu.add_command(label="  Installed app...", command=self.add_app_installed)
+        menu.add_command(label="  Websites...", command=self.add_websites)
+        menu.add_command(label="  From an open window...", command=self.add_app_window)
+        menu.add_command(label="  Program file...", command=self.add_app_file)
+        try:
+            menu.tk_popup(anchor_widget.winfo_rootx(), anchor_widget.winfo_rooty() + anchor_widget.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _field(self, parent, title: str, value: str, on_change) -> ctk.CTkEntry:
+        label(parent, self.pal, title.upper(), "caps").pack(anchor="w", pady=(8, 3))
+        var = tk.StringVar(value=value)
+        var.trace_add("write", lambda *_: on_change(var.get()))
+        e = entry(parent, self.pal, var)
+        e.pack(fill="x")
+        return e
+
+    def _app_form(self, parent) -> None:
+        p, a = self.pal, self.app
+        body = card(parent, p, "Selected app")
+        top = ctk.CTkFrame(body, fg_color="transparent")
+        top.pack(fill="x")
+        for text, cmd, tip in (("✕", self.del_app, "Remove"), ("▼", lambda: self.move_app(1), "Move down"),
+                               ("▲", lambda: self.move_app(-1), "Move up")):
+            b = button(top, p, text, cmd, "ghost", width=34, font=font(12))
+            b.pack(side="right")
+            Tooltip(b, lambda t=tip: t, p)
+        label(top, p, a["name"] or "App", font=font(14, "bold")).pack(side="left")
+
+        def set_key(key, redraw=False):
+            def f(v):
+                a[key] = v
+                self.changed()
+                if redraw:
+                    self.canvas.redraw()
+            return f
+
+        self._field(body, "Name", a["name"], set_key("name", True))
+        label(body, p, "PROGRAM", "caps").pack(anchor="w", pady=(8, 3))
+        prog = ctk.CTkFrame(body, fg_color="transparent")
+        prog.pack(fill="x")
+        self.path_var = tk.StringVar(value=a["path"])
+        self.path_var.trace_add("write", lambda *_: set_key("path")(self.path_var.get()))
+        entry(prog, p, self.path_var).pack(side="left", fill="x", expand=True)
+        button(prog, p, "Browse", self.browse_app_path, "secondary", width=70).pack(side="left", padx=(6, 0))
+        if a.get("urls"):
+            sites = ctk.CTkFrame(body, fg_color="transparent")
+            sites.pack(fill="x", pady=(8, 0))
+            label(sites, p, f"{len(a['urls'])} websites open as tabs", "muted").pack(side="left")
+            button(sites, p, "Edit websites", self.edit_websites, "secondary", width=110).pack(side="right")
+        self._field(body, "Arguments", a["args"], set_key("args"))
+        find = ctk.CTkFrame(body, fg_color="transparent")
+        find.pack(fill="x")
+        c1 = ctk.CTkFrame(find, fg_color="transparent")
+        c2 = ctk.CTkFrame(find, fg_color="transparent")
+        c1.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        c2.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self._field(c1, "Window exe", a["match_exe"], set_key("match_exe"))
+        self._field(c2, "Title contains", a["match_title"], set_key("match_title"))
+
+        label(body, p, "MONITOR", "caps").pack(anchor="w", pady=(10, 3))
+        mon = option_menu(body, p, [m.label for m in self.monitors] or ["(none)"], command=self._on_monitor_pick)
+        mon.pack(fill="x")
+        if self.monitors:
+            mon.set(resolve_monitor(self.monitors, a["monitor"], a["monitor_index"]).label)
+        label(body, p, "WINDOW", "caps").pack(anchor="w", pady=(10, 3))
+        st = segmented(body, p, list(STATE_NAMES.values()), command=self._on_state_pick)
+        st.pack(fill="x")
+        st.set(STATE_NAMES.get(a["state"], "Normal"))
+
+        label(body, p, "POSITION (% OF THE SCREEN)", "caps").pack(anchor="w", pady=(10, 3))
+        pos = ctk.CTkFrame(body, fg_color="transparent")
+        pos.pack(fill="x")
+        self.pos_vars = {}
+        self._pos_updating = False
+        for k, title in (("x", "Left"), ("y", "Top"), ("w", "Width"), ("h", "Height")):
+            col = ctk.CTkFrame(pos, fg_color="transparent")
+            col.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            var = tk.StringVar(value=self._pct(a[k]))
+            var.trace_add("write", lambda *_x, k=k: self._on_pos_edit(k))
+            entry(col, p, var, width=60).pack(fill="x")
+            label(col, p, title, "faint", anchor="center").pack(fill="x")
+            self.pos_vars[k] = var
+
+        opts = ctk.CTkFrame(body, fg_color="transparent")
+        opts.pack(fill="x", pady=(10, 0))
+        for key, text in (("always_launch", "Always open a new window"), ("focus", "Focus it when done")):
+            var = tk.BooleanVar(value=bool(a.get(key)))
+            switch(opts, p, text, var, command=lambda k=key, v=var: set_key(k)(bool(v.get()))).pack(anchor="w", pady=3)
+        waits = ctk.CTkFrame(body, fg_color="transparent")
+        waits.pack(fill="x", pady=(6, 0))
+        for key, title, hint in (("max_wait", "Wait up to (s)", "0 = auto (2 min for games)"),
+                                 ("wait_seconds", "Then pause (s)", "before the next app")):
+            col = ctk.CTkFrame(waits, fg_color="transparent")
+            col.pack(side="left", fill="x", expand=True, padx=(0, 6))
+            label(col, p, title.upper(), "caps").pack(anchor="w", pady=(0, 3))
+            var = tk.StringVar(value=f"{a.get(key, 0):g}")
+
+            def setter(*_x, key=key, var=var):
+                try:
+                    a[key] = max(0.0, float(var.get() or 0))
+                except ValueError:
+                    return
+                self.changed()
+            var.trace_add("write", setter)
+            entry(col, p, var).pack(fill="x")
+            label(col, p, hint, "faint").pack(anchor="w")
+
+    @staticmethod
+    def _pct(v: float) -> str:
+        return f"{v * 100:.1f}".rstrip("0").rstrip(".")
+
+    def _on_pos_edit(self, key: str) -> None:
+        if self._pos_updating or not self.app:
             return
-        auto = config.number_hotkey(self.mi) if self.cfg.get("number_hotkeys", True) else ""
-        pretty = "+".join(k.capitalize() for k in auto.split("+"))
-        self.jump_hint.set(f"empty = {pretty}" if auto and not self.mode.get("hotkey") else "")
-
-    # ---------------------------------------------------------------- auto-switch
-    def refresh_times(self):
-        self.times_tree.delete(*self.times_tree.get_children())
-        for i, t in enumerate(self.mode["auto"]["times"] if self.mode else []):
-            days = t["days"]
-            if days == list(range(7)):
-                label = "Every day"
-            elif days == list(range(5)):
-                label = "Weekdays"
-            elif days == [5, 6]:
-                label = "Weekends"
-            else:
-                label = ", ".join(config.DAYS[d] for d in days)
-            self.times_tree.insert("", "end", iid=str(i), values=(t["time"], label))
-
-    def add_time(self):
-        if not self.mode:
+        try:
+            v = float(self.pos_vars[key].get()) / 100
+        except ValueError:
             return
+        self.app[key] = min(max(v, 0.0), 1.0)
+        self.changed()
+        self.canvas.redraw()
 
-        def done(entry):
-            self.mode["auto"]["times"].append(entry)
-            self.mode["auto"]["times"].sort(key=lambda t: t["time"])
-            self.mark_dirty()
-            self.refresh_times()
-        TimeDialog(self.root, done)
+    def _on_monitor_pick(self, value: str) -> None:
+        m = next((m for m in self.monitors if m.label == value), None)
+        if m and self.app:
+            self.app["monitor"], self.app["monitor_index"] = m.device, m.index
+            self.changed()
+            self.canvas.redraw()
 
-    def del_time(self):
-        sel = self.times_tree.selection()
-        if sel and self.mode:
-            del self.mode["auto"]["times"][int(sel[0])]
-            self.mark_dirty()
-            self.refresh_times()
+    def _on_state_pick(self, value: str) -> None:
+        if self.app:
+            self.app["state"] = next(k for k, v in STATE_NAMES.items() if v == value)
+            self.changed("main")
 
-    def pick_trigger_program(self):
-        if not self.mode:
-            return
+    def _on_canvas_select(self, i: int) -> None:
+        if i >= 0 and i != self.ai:
+            self.ai = i
+            self._render_on_release = True
 
-        def done(exes):
-            lines = self.auto_apps_text.get_lines()
-            lines += [e for e in exes if e.lower() not in {x.lower() for x in lines}]
-            self.auto_apps_text.set_lines(lines)
-            self._on_auto_apps()
-        ProgramPicker(self.root, done)
+    def _on_canvas_change(self, i: int) -> None:
+        # Called after a drag ends, or from double-click / the right-click menu: never mid-drag.
+        self.ai = i
+        self.changed()
+        self._render_on_release = False
+        self.root.after(1, self.render_main)
 
-    def _on_auto_apps(self):
-        if self.mode is not None and not self._loading:
-            self.mode["auto"]["apps"] = self.auto_apps_text.get_lines()
-            self.mark_dirty()
+    def _canvas_released(self, _e=None) -> None:
+        if self._render_on_release:
+            self._render_on_release = False
+            self.root.after(1, self.render_main)
 
-    def _on_return_toggle(self):
-        if self.mode is not None and not self._loading:
-            self.mode["auto"]["return_on_close"] = bool(self.return_var.get())
-            self.mark_dirty()
+    # ------------------------------------------------------------------ wallpaper
+    def render_wallpaper(self, body) -> None:
+        p = self.pal
+        lst = card(body, p, "Wallpapers for this mode",
+                   "Monitor numbers here are Wallpaper Engine's own (0 = its first monitor).")
+        wps = self.mode["wallpapers"]
+        if not wps:
+            label(lst, p, "No wallpaper set - the current one stays.", "faint").pack(anchor="w")
+        mon_values = ["Wallpaper Engine decides"] + [f"Monitor {i}" for i in range(max(len(self.monitors), 1))]
+        for i, wp in enumerate(wps):
+            row = ctk.CTkFrame(lst, fg_color=p["card_hover"], corner_radius=8)
+            row.pack(fill="x", pady=3)
+            icon = "♫" if wp["type"] == "playlist" else "◩"
+            label(row, p, icon, font=font(18), width=34, anchor="center").pack(side="left", padx=(8, 4), pady=8)
+            txt = ctk.CTkFrame(row, fg_color="transparent")
+            txt.pack(side="left", fill="x", expand=True)
+            title = wp["value"] if wp["type"] == "playlist" else (
+                self._wallpaper_title(wp["value"]) or os.path.basename(os.path.dirname(wp["value"])) or wp["value"])
+            label(txt, p, title, font=font(13, "bold")).pack(anchor="w")
+            label(txt, p, "Playlist" if wp["type"] == "playlist" else wp["value"], "faint").pack(anchor="w")
+            button(row, p, "✕", lambda i=i: self.del_wallpaper(i), "ghost", width=34).pack(side="right", padx=6)
+            om = option_menu(row, p, mon_values, width=190,
+                             command=lambda v, wp=wp: self._set_wp_monitor(wp, v, mon_values))
+            om.set(mon_values[min(wp["monitor"] + 1, len(mon_values) - 1)])
+            om.pack(side="right", padx=4)
+        btns = ctk.CTkFrame(lst, fg_color="transparent")
+        btns.pack(fill="x", pady=(10, 0))
+        button(btns, p, "+  From my library", self.add_wallpaper_library).pack(side="left")
+        button(btns, p, "+  File", self.add_wallpaper_file, "secondary", width=90).pack(side="left", padx=6)
+        button(btns, p, "+  Playlist", self.add_wallpaper_playlist, "secondary", width=110).pack(side="left")
+        if not wallpaper.resolve_exe(self.cfg.get("wallpaper_engine_path", "")):
+            warn = card(body, p, "Wallpaper Engine not found")
+            label(warn, p, "Set where wallpaper64.exe is in Settings → Wallpaper Engine.", "muted").pack(anchor="w")
+            button(warn, p, "Open settings", lambda: self.open_settings("wallpaper"), "secondary",
+                   width=130).pack(anchor="w", pady=(8, 0))
 
-    # ---------------------------------------------------------------- misc actions
-    def _on_theme_pick(self):
-        key = list(config.THEMES)[self.theme_cb.current()]
-        self._set_global("theme", key)
-        self.palette = theme.apply(self.root, key)
-        fix_treeview_rows(self.root)
+    def _set_wp_monitor(self, wp: dict, value: str, values: list[str]) -> None:
+        wp["monitor"] = values.index(value) - 1
+        self.changed()
+
+    @staticmethod
+    def _wallpaper_title(path: str) -> str:
+        if os.path.basename(path).lower() != "project.json":
+            return ""
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                return str(json.load(f).get("title", ""))
+        except (OSError, ValueError):
+            return ""
+
+    def add_wallpaper_library(self):
+        we = wallpaper.resolve_exe(self.cfg.get("wallpaper_engine_path", ""))
+        WallpaperPicker(self.root, self.pal, we, self.monitors, self._add_wallpaper)
+
+    def _add_wallpaper(self, entry_: dict):
+        self.mode["wallpapers"].append(entry_)
+        self.changed("main")
+
+    def add_wallpaper_file(self):
+        path = filedialog.askopenfilename(title="Choose a wallpaper (project.json, video, web page...)")
+        if path:
+            self._add_wallpaper({"type": "wallpaper", "value": os.path.normpath(path), "monitor": -1})
+
+    def add_wallpaper_playlist(self):
+        name = ask_text(self.root, self.pal, "Playlist", "Wallpaper Engine playlist name")
+        if name:
+            self._add_wallpaper({"type": "playlist", "value": name, "monitor": -1})
+
+    def del_wallpaper(self, i: int):
+        del self.mode["wallpapers"][i]
+        self.changed("main")
+
+    # ------------------------------------------------------------------ notifications
+    def render_notify(self, body) -> None:
+        p = self.pal
+        c = card(body, p, "Do Not Disturb")
+        var = tk.StringVar(value=self.mode["dnd"])
+        for key, title, desc in DND_OPTIONS:
+            sel = key == self.mode["dnd"]
+            row = ctk.CTkFrame(c, fg_color=p["select"] if sel else p["card_hover"], corner_radius=8,
+                               border_width=2 if sel else 0, border_color=p["accent"])
+            row.pack(fill="x", pady=4)
+            rb = ctk.CTkRadioButton(row, text="", variable=var, value=key, width=24,
+                                    fg_color=p["accent"], hover_color=p["accent_hover"],
+                                    command=lambda k=key: self._set_dnd(k))
+            rb.pack(side="left", padx=(14, 4), pady=12)
+            txt = ctk.CTkFrame(row, fg_color="transparent")
+            txt.pack(side="left", fill="x", expand=True, padx=(0, 12), pady=6)
+            t1 = label(txt, p, title, font=font(14, "bold"))
+            t1.pack(anchor="w")
+            t2 = label(txt, p, desc, "muted")
+            t2.pack(anchor="w")
+            for w in (row, txt, t1, t2):
+                w.bind("<Button-1>", lambda e, k=key: self._set_dnd(k))
+        tip = card(body, p, "Let Discord (or any app) through")
+        label(tip, p, "Choose 'Priority only' above, then add the apps you want to hear from to Windows' "
+                      "priority list.", "muted", wraplength=640, justify="left").pack(anchor="w")
+        button(tip, p, "Open Windows priority list", self.open_priority_settings, "secondary",
+               width=210).pack(anchor="w", pady=(10, 0))
+
+    def _set_dnd(self, key: str) -> None:
+        self.mode["dnd"] = key
+        self.changed("main")
 
     def open_priority_settings(self):
         if sys.platform == "win32":
             winapi.open_uri("ms-settings:notifications")
         else:
             messagebox.showinfo("Priority notifications", "Opens Windows Settings > Notifications.")
+
+    # ------------------------------------------------------------------ auto-switch
+    def render_auto(self, body) -> None:
+        p = self.pal
+        auto = self.mode["auto"]
+        t = card(body, p, "At these times")
+        if not auto["times"]:
+            label(t, p, "No times set.", "faint").pack(anchor="w")
+        for i, item in enumerate(auto["times"]):
+            row = ctk.CTkFrame(t, fg_color=p["card_hover"], corner_radius=8)
+            row.pack(fill="x", pady=3)
+            label(row, p, item["time"], font=font(18, "bold"), width=80).pack(side="left", padx=(14, 6), pady=8)
+            label(row, p, self._days_label(item["days"]), "muted").pack(side="left")
+            button(row, p, "✕", lambda i=i: self.del_time(i), "ghost", width=34).pack(side="right", padx=6)
+        button(t, p, "+  Add a time", self.add_time, width=140).pack(anchor="w", pady=(10, 0))
+
+        a = card(body, p, "When a program starts", "One program per line, e.g. steam.exe or "
+                 "VALORANT-Win64-Shipping.exe")
+        box = textbox(a, p, 110)
+        box.pack(fill="x")
+        box.insert("1.0", "\n".join(auto["apps"]))
+        box.bind("<KeyRelease>", lambda e: self._save_lines(box, auto, "apps"))
+        button(a, p, "Pick a running program", self.pick_trigger_program, "secondary",
+               width=190).pack(anchor="w", pady=(10, 0))
+        var = tk.BooleanVar(value=auto["return_on_close"])
+        switch(a, p, "Go back to the previous mode when it closes", var,
+               command=lambda: (auto.__setitem__("return_on_close", bool(var.get())), self.changed())
+               ).pack(anchor="w", pady=(12, 0))
+        label(body, p, "Tip: pause auto-switching any time from the tray icon's menu.", "faint").pack(anchor="w")
+
+    @staticmethod
+    def _days_label(days: list[int]) -> str:
+        if days == list(range(7)):
+            return "Every day"
+        if days == list(range(5)):
+            return "Weekdays"
+        if days == [5, 6]:
+            return "Weekends"
+        return ", ".join(config.DAYS[d] for d in days)
+
+    def add_time(self):
+        def done(e):
+            self.mode["auto"]["times"].append(e)
+            self.mode["auto"]["times"].sort(key=lambda t: t["time"])
+            self.changed("main")
+        TimeDialog(self.root, self.pal, done)
+
+    def del_time(self, i: int):
+        del self.mode["auto"]["times"][i]
+        self.changed("main")
+
+    def pick_trigger_program(self):
+        def done(exes):
+            have = {x.lower() for x in self.mode["auto"]["apps"]}
+            self.mode["auto"]["apps"] += [e for e in exes if e.lower() not in have]
+            self.changed("main")
+        ProgramPicker(self.root, self.pal, done)
+
+    def _save_lines(self, box: ctk.CTkTextbox, target: dict, key: str) -> None:
+        target[key] = [ln.strip() for ln in box.get("1.0", "end").splitlines() if ln.strip()]
+        self.changed()
+
+    # ------------------------------------------------------------------ entering / leaving
+    def _lines_card(self, body, title: str, subtitle: str, key: str, height: int = 80):
+        c = card(body, self.pal, title, subtitle)
+        box = textbox(c, self.pal, height)
+        box.pack(fill="x")
+        box.insert("1.0", "\n".join(self.mode[key]))
+        box.bind("<KeyRelease>", lambda e: self._save_lines(box, self.mode, key))
+        return c
+
+    def render_enter(self, body) -> None:
+        self._lines_card(body, "Close these programs", "One exe name per line, e.g. steam.exe", "close_on_enter")
+        self._lines_card(body, "Run commands", "One per line, e.g.  start https://music.youtube.com", "commands")
+        c = self._lines_card(body, "Send web requests", "One URL per line ('POST url' for a POST). Starts Alexa "
+                             "routines, IFTTT applets, Home Assistant scenes...", "webhooks")
+        button(c, self.pal, "How to trigger Alexa", self.alexa_help, "secondary", width=170).pack(anchor="w", pady=(10, 0))
+
+    def render_leave(self, body) -> None:
+        p = self.pal
+        c = card(body, p, "Windows")
+        var = tk.BooleanVar(value=self.mode["close_apps_on_exit"])
+        switch(c, p, "Close the windows this mode opened", var,
+               command=lambda: (self.mode.__setitem__("close_apps_on_exit", bool(var.get())), self.changed())
+               ).pack(anchor="w")
+        label(c, p, "Apps the next mode also uses stay open. Apps that hide in the tray (Discord, Spotify...) "
+                    "are fully quit.", "faint", wraplength=640, justify="left").pack(anchor="w", pady=(6, 0))
+        self._lines_card(body, "Run commands", "One per line", "leave_commands")
+        c = self._lines_card(body, "Send web requests", "e.g. a 'goodnight' Alexa routine", "leave_webhooks")
+        button(c, p, "How to trigger Alexa", self.alexa_help, "secondary", width=170).pack(anchor="w", pady=(10, 0))
 
     def alexa_help(self):
         messagebox.showinfo("Trigger Alexa from a mode", (
@@ -674,224 +720,265 @@ class Editor:
             "3. In the Alexa app, make a routine: When -> Smart Home -> that monkey; then add "
             "what Alexa should do (lights, music, an announcement...).\n"
             "4. In Voice Monkey's dashboard, copy the trigger URL for the monkey and paste it "
-            "into 'Web requests' here.\n\n"
+            "into 'Send web requests'.\n\n"
             "Any other web link works the same way (IFTTT webhooks, Home Assistant, etc.)."))
 
-    # ---------------------------------------------------------------- variable plumbing
-    def _global_var(self, key):
+    # ------------------------------------------------------------------ mode settings
+    def render_mode(self, body) -> None:
+        p, m = self.pal, self.mode
+        c = card(body, p, "Name")
+        var = tk.StringVar(value=m["name"])
+
+        def set_name(*_):
+            m["name"] = var.get()
+            self.side_title.configure(text=m["name"] or "Untitled")
+            self.changed()
+            self.render_rail()
+        var.trace_add("write", set_name)
+        entry(c, p, var).pack(fill="x")
+
+        c = card(body, p, "Colour")
+        row = ctk.CTkFrame(c, fg_color="transparent")
+        row.pack(anchor="w")
+        current = mode_color(m, self.mi)
+        for col in MODE_COLORS:
+            ctk.CTkButton(row, text="✓" if col == current else "", width=34, height=34, corner_radius=17,
+                          fg_color=col, hover_color=col, text_color="#ffffff", font=font(14, "bold"),
+                          border_width=3 if col == current else 0, border_color=p["text"],
+                          command=lambda col=col: self._set_color(col)).pack(side="left", padx=3)
+
+        c = card(body, p, "Jump-to hotkey", "Switches straight to this mode.")
+        row = ctk.CTkFrame(c, fg_color="transparent")
+        row.pack(fill="x")
+        hk = tk.StringVar(value=m["hotkey"])
+
+        def set_hk(*_):
+            m["hotkey"] = hk.get().strip()
+            self.changed()
+            self.render_rail()
+        hk.trace_add("write", set_hk)
+        entry(row, p, hk, width=240).pack(side="left")
+        button(row, p, "Record", lambda: record_hotkey(self.root, p, hk.set), "secondary",
+               width=80).pack(side="left", padx=6)
+        auto = config.number_hotkey(self.mi) if self.cfg.get("number_hotkeys", True) else ""
+        if auto:
+            label(c, p, f"Leave empty to use {pretty_hotkey(auto)}", "faint").pack(anchor="w", pady=(6, 0))
+
+        c = card(body, p, "Order & copies")
+        row = ctk.CTkFrame(c, fg_color="transparent")
+        row.pack(anchor="w")
+        button(row, p, "Move up", lambda: self.move_mode(-1), "secondary", width=100).pack(side="left")
+        button(row, p, "Move down", lambda: self.move_mode(1), "secondary", width=100).pack(side="left", padx=6)
+        button(row, p, "Duplicate", self.dup_mode, "secondary", width=100).pack(side="left")
+
+        c = card(body, p, "Delete mode")
+        label(c, p, "Gone for good once you save.", "faint").pack(anchor="w")
+        button(c, p, "Delete this mode", self.del_mode, "danger", width=150).pack(anchor="w", pady=(8, 0))
+
+    def _set_color(self, col: str):
+        self.mode["color"] = col
+        self.changed("rail main")
+
+    # ================================================================== settings page
+    def open_settings(self, page: str = "") -> None:
+        self.settings_open = True
+        if page:
+            self.settings_page = page
+        self.build()
+
+    def close_settings(self) -> None:
+        self.settings_open = False
+        self.build()
+
+    def build_settings(self) -> None:
+        p = self.pal
+        nav_bg = tk.Frame(self.root, bg=p["side"])
+        nav_bg.pack(side="left", fill="y")
+        nav = ctk.CTkFrame(nav_bg, fg_color=p["side"], corner_radius=0, width=230)
+        nav.pack(side="right", fill="y", padx=(60, 0))
+        nav.pack_propagate(False)
+        label(nav, p, "MODESWITCH SETTINGS", "caps").pack(fill="x", padx=14, pady=(48, 6))
+        self.settings_nav = {}
+        for key, text in SETTINGS_PAGES:
+            item = NavItem(nav, p, "", text, lambda k=key: self._settings_select(k))
+            item.pack(fill="x", padx=6, pady=1)
+            item.set_selected(key == self.settings_page)
+            self.settings_nav[key] = item
+        content = ctk.CTkFrame(self.root, fg_color=p["main"], corner_radius=0)
+        content.pack(side="left", fill="both", expand=True)
+        self.settings_content_host = content
+        self.settings_body = ctk.CTkScrollableFrame(content, fg_color=p["main"], width=720,
+                                                    scrollbar_button_color=p["select"])
+        self.settings_body.pack(side="left", fill="y", padx=(40, 0), pady=(40, 0))
+        close = ctk.CTkFrame(content, fg_color="transparent")
+        close.place(relx=1.0, x=-28, y=48, anchor="ne")
+        ctk.CTkButton(close, text="✕", width=38, height=38, corner_radius=19, fg_color="transparent",
+                      border_width=2, border_color=p["muted"], text_color=p["muted"], hover_color=p["hover"],
+                      font=font(14, "bold"), command=self.close_settings).pack()
+        label(close, p, "ESC", "caps", anchor="center").pack(pady=(4, 0))
+        self.render_settings_page()
+        if self.dirty:
+            self.show_unsaved_bar()
+
+    def _settings_select(self, key: str) -> None:
+        self.settings_page = key
+        for k, item in self.settings_nav.items():
+            item.set_selected(k == key)
+        self.render_settings_page()
+
+    def render_settings_page(self) -> None:
+        p, b = self.pal, self.settings_body
+        for w in b.winfo_children():
+            w.destroy()
+        label(b, p, dict(SETTINGS_PAGES)[self.settings_page], "title").pack(anchor="w", pady=(0, 16))
+        getattr(self, f"settings_{self.settings_page}")(b)
+
+    def _global_switch(self, parent, key: str, text: str, default=True):
+        var = tk.BooleanVar(value=bool(self.cfg.get(key, default)))
+        switch(parent, self.pal, text, var,
+               command=lambda: (self.cfg.__setitem__(key, bool(var.get())), self.changed())).pack(anchor="w", pady=4)
+
+    def _hotkey_field(self, parent, title: str, key: str):
+        c = card(parent, self.pal, title)
+        row = ctk.CTkFrame(c, fg_color="transparent")
+        row.pack(fill="x")
         var = tk.StringVar(value=self.cfg.get(key, ""))
-        var.trace_add("write", lambda *_: self._set_global(key, var.get().strip()))
-        return var
+        var.trace_add("write", lambda *_: (self.cfg.__setitem__(key, var.get().strip()), self.changed()))
+        entry(row, self.pal, var, width=260).pack(side="left")
+        button(row, self.pal, "Record", lambda: record_hotkey(self.root, self.pal, var.set), "secondary",
+               width=80).pack(side="left", padx=6)
 
-    def _set_global(self, key, value):
-        if self._loading:
-            return
-        self.cfg[key] = value
-        self.mark_dirty()
+    def settings_hotkeys(self, b):
+        self._hotkey_field(b, "Next mode", "hotkey")
+        self._hotkey_field(b, "Previous mode", "previous_hotkey")
+        c = card(b, self.pal, "Jump to a mode")
+        self._global_switch(c, "number_hotkeys", "Ctrl + Alt + Shift + 1 … 9 jump to modes 1 … 9")
+        label(c, self.pal, "A mode's own jump-to hotkey (in Mode settings) replaces its number key.",
+              "faint").pack(anchor="w", pady=(4, 0))
 
-    def _mode_var(self, key, kind=tk.StringVar, on_change=None):
-        var = kind()
+    def settings_appearance(self, b):
+        p = self.pal
+        c = card(b, p, "Theme")
+        seg = segmented(c, p, list(config.THEMES.values()), command=self._set_theme)
+        seg.pack(anchor="w")
+        seg.set(config.THEMES[self.cfg.get("theme", "system")])
+        c = card(b, p, "Mode banner", "The bar that slides in from the right when you switch.")
+        self._global_switch(c, "show_banner", "Show the banner")
+        label(c, p, "STAYS UP FOR (AFTER THE SWITCH)", "caps").pack(anchor="w", pady=(10, 3))
+        values = ["1 s", "2 s", "3 s", "5 s"]
+        om = option_menu(c, p, values, width=120,
+                         command=lambda v: (self.cfg.__setitem__("banner_seconds", float(v[:-2])), self.changed()))
+        om.set(f"{self.cfg.get('banner_seconds', 2):g} s")
+        om.pack(anchor="w")
 
-        def write(*_):
-            if self._loading or not self.mode:
-                return
-            try:
-                self.mode[key] = var.get()
-            except tk.TclError:
-                return
-            self.mark_dirty()
-            if on_change:
-                on_change()
-        var.trace_add("write", write)
-        return var
+    def _set_theme(self, value: str):
+        self.cfg["theme"] = next(k for k, v in config.THEMES.items() if v == value)
+        self.dirty = True
+        self.root.title("ModeSwitch • unsaved changes")
+        self.build()
 
-    def _app_var(self, key, kind=tk.StringVar):
-        var = kind()
+    def settings_behavior(self, b):
+        p = self.pal
+        c = card(b, p, "Startup")
+        var = tk.BooleanVar(value=self.autostart)
 
-        def write(*_):
-            if self._loading or not self.app:
-                return
-            try:
-                val = var.get()
-            except tk.TclError:
-                return
-            if key in ("wait_seconds", "max_wait"):
-                try:
-                    val = float(val or 0)
-                except ValueError:
-                    return
-            self.app[key] = val
-            self.mark_dirty()
-            if key == "name":
-                self.refresh_apps()
-                self.canvas.redraw()
-        var.trace_add("write", write)
-        self.app_vars[key] = var
-        return var
+        def set_auto():
+            self.autostart = bool(var.get())
+            self.changed()
+        switch(c, p, "Start ModeSwitch when I sign in to Windows", var, command=set_auto).pack(anchor="w")
+        c = card(b, p, "Closing apps")
+        self._global_switch(c, "quit_tray_apps", "Fully quit apps that hide in the tray (Discord, Spotify, Steam...)")
+        c = card(b, p, "Undo", "Switch straight back within this time to restore what was just closed.")
+        undo_vals = {"Off": 0, "5 seconds": 5, "10 seconds": 10, "30 seconds": 30, "1 minute": 60}
+        om = option_menu(c, p, list(undo_vals), width=160,
+                         command=lambda v: (self.cfg.__setitem__("undo_seconds", undo_vals[v]), self.changed()))
+        om.set(next((k for k, v in undo_vals.items() if v == self.cfg.get("undo_seconds", 10)), "10 seconds"))
+        om.pack(anchor="w")
+        c = card(b, p, "Waiting for games", "How long to wait for a game's window before giving up.")
+        game_vals = {"30 seconds": 30, "1 minute": 60, "2 minutes": 120, "5 minutes": 300}
+        om = option_menu(c, p, list(game_vals), width=160,
+                         command=lambda v: (self.cfg.__setitem__("game_wait", game_vals[v]), self.changed()))
+        om.set(next((k for k, v in game_vals.items() if v == self.cfg.get("game_wait", 120)), "2 minutes"))
+        om.pack(anchor="w")
 
-    def _on_text(self, st: ScrollText, key: str):
-        if self.mode is not None:
-            self.mode[key] = st.get_lines()
-            self.mark_dirty()
+    def settings_wallpaper(self, b):
+        p = self.pal
+        c = card(b, p, "wallpaper64.exe", "Found automatically if it's installed through Steam.")
+        row = ctk.CTkFrame(c, fg_color="transparent")
+        row.pack(fill="x")
+        var = tk.StringVar(value=self.cfg.get("wallpaper_engine_path", ""))
+        var.trace_add("write", lambda *_: (self.cfg.__setitem__("wallpaper_engine_path", var.get().strip()),
+                                           self.changed()))
+        entry(row, p, var).pack(side="left", fill="x", expand=True)
 
-    # ---------------------------------------------------------------- modes
-    def refresh_modes(self):
-        sel = self.mi
-        self.modes_lb.delete(0, "end")
-        for i, m in enumerate(self.cfg["modes"]):
-            self.modes_lb.insert("end", f"  {i + 1}.  {m['name']}")
-            self.modes_lb.itemconfigure(i, foreground=config.PALETTE[i % len(config.PALETTE)])
-        if 0 <= sel < len(self.cfg["modes"]):
-            self.modes_lb.selection_set(sel)
-            self.modes_lb.see(sel)
+        def browse():
+            path = filedialog.askopenfilename(title="Find wallpaper64.exe", filetypes=[("Programs", "*.exe")])
+            if path:
+                var.set(os.path.normpath(path))
 
-    def _on_mode_pick(self):
-        sel = self.modes_lb.curselection()
-        if sel:
-            self.select_mode(sel[0])
+        def detect():
+            found = wallpaper.find_wallpaper_engine()
+            if found:
+                var.set(found)
+            else:
+                messagebox.showinfo("Wallpaper Engine", "Couldn't find it - use Browse.")
+        button(row, p, "Browse", browse, "secondary", width=80).pack(side="left", padx=6)
+        button(row, p, "Detect", detect, "secondary", width=80).pack(side="left")
 
-    def select_mode(self, i: int):
-        self.mi = i
-        self.ai = 0 if self.mode and self.mode["apps"] else -1
-        self._loading = True
-        m = self.mode or config.normalize_mode({})
-        self.name_var.set(m["name"])
-        self.mode_hotkey_var.set(m["hotkey"])
-        self.close_exit_var.set(bool(m["close_apps_on_exit"]))
-        self.dnd_cb.current(DND_KEYS.index(m["dnd"]))
-        self.close_text.set_lines(m["close_on_enter"])
-        self.cmd_text.set_lines(m["commands"])
-        self.hook_text.set_lines(m["webhooks"])
-        self.leave_cmd_text.set_lines(m["leave_commands"])
-        self.leave_hook_text.set_lines(m["leave_webhooks"])
-        self.auto_apps_text.set_lines(m["auto"]["apps"])
-        self.return_var.set(bool(m["auto"]["return_on_close"]))
-        self._loading = False
-        self.refresh_times()
-        self.update_jump_hint()
-        self.refresh_modes()
-        self.refresh_wallpapers()
-        self.refresh_apps()
-        self.load_app_form()
+    def settings_about(self, b):
+        p = self.pal
+        c = card(b, p, f"ModeSwitch {__version__}")
+        label(c, p, f"Settings file:  {config.config_path()}", "muted").pack(anchor="w")
+        label(c, p, f"Log file:  {config.log_path()}", "muted").pack(anchor="w", pady=(2, 0))
+        button(c, p, "Open settings folder", lambda: self._open_path(config.home_dir()), "secondary",
+               width=170).pack(anchor="w", pady=(10, 0))
 
+    @staticmethod
+    def _open_path(path: str):
+        if sys.platform == "win32":
+            os.startfile(path)
+
+    # ================================================================== modes
     def add_mode(self):
-        name = simpledialog.askstring("New mode", "Name of the new mode:", parent=self.root)
+        name = ask_text(self.root, self.pal, "New mode", "Name of the new mode")
         if not name:
             return
         self.cfg["modes"].append(config.normalize_mode({"name": name}))
-        self.mark_dirty()
-        self.select_mode(len(self.cfg["modes"]) - 1)
+        self.mi = len(self.cfg["modes"]) - 1
+        self.ai = -1
+        self.section = "apps"
+        self.settings_open = False
+        self.dirty = True
+        self.root.title("ModeSwitch • unsaved changes")
+        self.build()
 
     def dup_mode(self):
-        if not self.mode:
-            return
         m = copy.deepcopy(self.mode)
         m["name"] += " copy"
         m["hotkey"] = ""
+        m["color"] = ""
         self.cfg["modes"].insert(self.mi + 1, m)
-        self.mark_dirty()
-        self.select_mode(self.mi + 1)
+        self.mi += 1
+        self.changed("rail side main")
 
     def del_mode(self):
-        if not self.mode or not messagebox.askyesno("Delete mode", f"Delete mode '{self.mode['name']}'?"):
+        if not messagebox.askyesno("Delete mode", f"Delete the mode '{self.mode['name']}'?"):
             return
         del self.cfg["modes"][self.mi]
-        self.mark_dirty()
-        self.select_mode(min(self.mi, len(self.cfg["modes"]) - 1))
+        self.mi = min(self.mi, len(self.cfg["modes"]) - 1)
+        self.ai = 0 if self.mode and self.mode["apps"] else -1
+        self.section = "apps"
+        self.changed("rail side main")
 
     def move_mode(self, step: int):
         j = self.mi + step
         modes = self.cfg["modes"]
-        if self.mode and 0 <= j < len(modes):
+        if 0 <= j < len(modes):
             modes[self.mi], modes[j] = modes[j], modes[self.mi]
-            self.mark_dirty()
-            self.select_mode(j)
+            self.mi = j
+            self.changed("rail side main")
 
-    # ---------------------------------------------------------------- apps
-    def refresh_apps(self):
-        self.apps_lb.delete(0, "end")
-        apps = self.mode["apps"] if self.mode else []
-        for i, a in enumerate(apps):
-            extra = "" if a["state"] == "normal" else f"  [{a['state']}]"
-            if a.get("urls"):
-                extra += f"  ({len(a['urls'])} sites)"
-            self.apps_lb.insert("end", f" {i + 1}. {a['name']}{extra}")
-            self.apps_lb.itemconfigure(i, foreground=config.PALETTE[i % len(config.PALETTE)])
-        if 0 <= self.ai < len(apps):
-            self.apps_lb.selection_set(self.ai)
-            self.apps_lb.see(self.ai)
-        self.canvas.set_data(self.monitors, apps, self.ai)
-
-    def load_app_form(self):
-        a = self.app
-        self._loading = True
-        enabled = a is not None
-        for w in self.app_widgets:
-            try:
-                w.configure(state=("readonly" if isinstance(w, ttk.Combobox) else "normal") if enabled else "disabled")
-            except tk.TclError:
-                pass
-        a = a or config.normalize_app({"name": ""})
-        for key, var in self.app_vars.items():
-            var.set(a.get(key, False if isinstance(var, tk.BooleanVar) else ""))
-        self.mon_cb.configure(values=[m.label for m in self.monitors])
-        if self.monitors and enabled:
-            from .geometry import resolve_monitor
-            self.mon_cb.current(resolve_monitor(self.monitors, a["monitor"], a["monitor_index"]).index)
-        else:
-            self.mon_cb.set("")
-        self.state_cb.set(a["state"] if enabled else "")
-        n = len(a.get("urls") or [])
-        self.sites_var.set(f"{n} site{'s' if n != 1 else ''}" if n else "none (not a browser window)")
-        for k, var in self.pos_vars.items():
-            var.set(f"{a[k] * 100:.1f}".rstrip("0").rstrip(".") if enabled else "")
-        self._loading = False
-
-    def _on_app_pick(self):
-        sel = self.apps_lb.curselection()
-        if sel:
-            self.ai = sel[0]
-            self.canvas.selected = self.ai
-            self.canvas.redraw()
-            self.load_app_form()
-
-    def _on_canvas_select(self, i: int):
-        self.ai = i
-        self.apps_lb.selection_clear(0, "end")
-        if i >= 0:
-            self.apps_lb.selection_set(i)
-        self.load_app_form()
-
-    def _on_canvas_change(self, i: int):
-        self.mark_dirty()
-        self.ai = i
-        self.refresh_apps()
-        self.load_app_form()
-
-    def _on_monitor_pick(self):
-        if self.app and self.monitors:
-            m = self.monitors[self.mon_cb.current()]
-            self.app["monitor"], self.app["monitor_index"] = m.device, m.index
-            self.mark_dirty()
-            self.canvas.redraw()
-
-    def _on_state_pick(self):
-        if self.app:
-            self.app["state"] = self.state_cb.get()
-            self.mark_dirty()
-            self.refresh_apps()
-
-    def _on_pos_edit(self, key: str):
-        if self._loading or not self.app:
-            return
-        try:
-            v = float(self.pos_vars[key].get()) / 100
-        except ValueError:
-            return
-        self.app[key] = min(max(v, 0.0), 1.0)
-        self.mark_dirty()
-        self.canvas.redraw()
-
+    # ================================================================== apps
     def _new_app(self, **kw) -> dict:
         n = len(self.mode["apps"])
         primary = next((m for m in self.monitors if m.primary), self.monitors[0] if self.monitors else None)
@@ -902,65 +989,29 @@ class Editor:
         return config.normalize_app(base)
 
     def _add_apps(self, apps: list[dict]):
-        if not self.mode:
-            messagebox.showinfo("No mode", "Create a mode first.")
-            return
         self.mode["apps"].extend(apps)
         self.ai = len(self.mode["apps"]) - 1
-        self.mark_dirty()
-        self.refresh_apps()
-        self.load_app_form()
-
-    def add_app_file(self):
-        if not self.mode:
-            return
-        path = filedialog.askopenfilename(
-            title="Choose a program or shortcut",
-            filetypes=[("Programs and shortcuts", "*.exe *.lnk *.url *.bat *.cmd"), ("All files", "*.*")])
-        if not path:
-            return
-        path = os.path.normpath(path)
-        exe, args = "", ""
-        if path.lower().endswith(".exe"):
-            exe = os.path.basename(path)
-        elif path.lower().endswith(".lnk"):
-            target, args = winapi.resolve_shortcut(path)
-            if target.lower().endswith(".exe") and os.path.isfile(target):
-                path, exe = target, os.path.basename(target)
-        name = os.path.splitext(os.path.basename(path))[0]
-        self._add_apps([self._new_app(name=name, path=path, args=args, match_exe=exe)])
-        if not exe:
-            messagebox.showinfo("One more step", "I couldn't tell which program this opens. Fill in "
-                                "'Window exe' (e.g. Spotify.exe) so ModeSwitch can find its window.\n\n"
-                                "Easiest way: open the app, then use 'Add open window...' instead.")
+        self.section = "apps"
+        self.changed("main")
 
     def add_app_installed(self):
-        if self.mode:
-            InstalledAppPicker(self.root, self._picked_installed)
-
-    def _picked_installed(self, picks):
-        self._add_apps([self._new_app(name=a.name, path=a.path, args=a.args, match_exe=a.match_exe,
-                                      match_title=a.match_title) for a in picks])
+        InstalledAppPicker(self.root, self.pal, lambda picks: self._add_apps(
+            [self._new_app(name=a.name, path=a.path, args=a.args, match_exe=a.match_exe,
+                           match_title=a.match_title) for a in picks]))
 
     def add_websites(self):
-        if self.mode:
-            WebsitesDialog(self.root, lambda d: self._add_apps([self._new_app(**d)]))
+        WebsitesDialog(self.root, self.pal, lambda d: self._add_apps([self._new_app(**d)]))
 
     def edit_websites(self):
         app = self.app
-        if not app:
-            return
 
         def done(d):
             app.update(d)
-            self.mark_dirty()
-            self.refresh_apps()
-            self.load_app_form()
-        WebsitesDialog(self.root, done, app if app.get("urls") else None)
+            self.changed("main")
+        WebsitesDialog(self.root, self.pal, done, app if app.get("urls") else None)
 
     def add_app_window(self):
-        if self.mode:
-            WindowPicker(self.root, self._picked_windows)
+        WindowPicker(self.root, self.pal, self._picked_windows)
 
     def _picked_windows(self, wins):
         apps = []
@@ -977,36 +1028,46 @@ class Editor:
             apps.append(self._new_app(**app))
         self._add_apps(apps)
 
-    def browse_app_path(self):
-        if not self.app:
+    def add_app_file(self):
+        path = filedialog.askopenfilename(
+            title="Choose a program or shortcut",
+            filetypes=[("Programs and shortcuts", "*.exe *.lnk *.url *.bat *.cmd"), ("All files", "*.*")])
+        if not path:
             return
+        path = os.path.normpath(path)
+        exe, args = "", ""
+        if path.lower().endswith(".exe"):
+            exe = os.path.basename(path)
+        elif path.lower().endswith(".lnk"):
+            target, args = winapi.resolve_shortcut(path)
+            if target.lower().endswith(".exe") and os.path.isfile(target):
+                path, exe = target, os.path.basename(target)
+        self._add_apps([self._new_app(name=os.path.splitext(os.path.basename(path))[0], path=path,
+                                      args=args, match_exe=exe)])
+
+    def browse_app_path(self):
         path = filedialog.askopenfilename(title="Choose a program",
                                           filetypes=[("Programs", "*.exe *.lnk *.url"), ("All files", "*.*")])
         if path:
-            self.app_vars["path"].set(os.path.normpath(path))
-            if path.lower().endswith(".exe") and not self.app_vars["match_exe"].get():
-                self.app_vars["match_exe"].set(os.path.basename(path))
+            self.path_var.set(os.path.normpath(path))
+            if path.lower().endswith(".exe") and not self.app.get("match_exe"):
+                self.app["match_exe"] = os.path.basename(path)
+                self.changed("main")
 
     def del_app(self):
-        if self.app:
-            del self.mode["apps"][self.ai]
-            self.ai = min(self.ai, len(self.mode["apps"]) - 1)
-            self.mark_dirty()
-            self.refresh_apps()
-            self.load_app_form()
+        del self.mode["apps"][self.ai]
+        self.ai = min(self.ai, len(self.mode["apps"]) - 1)
+        self.changed("main")
 
     def move_app(self, step: int):
-        apps = self.mode["apps"] if self.mode else []
+        apps = self.mode["apps"]
         j = self.ai + step
-        if self.app and 0 <= j < len(apps):
+        if 0 <= j < len(apps):
             apps[self.ai], apps[j] = apps[j], apps[self.ai]
             self.ai = j
-            self.mark_dirty()
-            self.refresh_apps()
+            self.changed("main")
 
     def capture(self):
-        if not self.mode or not self.mode["apps"]:
-            return
         wins = winapi.list_windows()
         claimed, got, missing = set(), 0, []
         for app in self.mode["apps"]:
@@ -1023,96 +1084,17 @@ class Editor:
             if app["state"] == "normal":
                 app["x"], app["y"], app["w"], app["h"] = rect_to_fraction(m.work, w.rect)
             got += 1
-        self.mark_dirty()
-        self.refresh_apps()
-        self.load_app_form()
-        msg = f"Copied positions for {got} app(s)."
+        self.changed("main")
+        msg = f"Copied the positions of {got} app(s)."
         if missing:
-            msg += " Not open: " + ", ".join(missing)
-        self.status(msg)
+            msg += "\n\nNot open right now: " + ", ".join(missing)
+        messagebox.showinfo("Positions copied", msg)
 
-    # ---------------------------------------------------------------- wallpaper / dnd
-    def _on_dnd_pick(self):
-        if self.mode:
-            self.mode["dnd"] = DND_KEYS[self.dnd_cb.current()]
-            self.mark_dirty()
-
-    def refresh_wallpapers(self):
-        self.wp_tree.delete(*self.wp_tree.get_children())
-        for i, wp in enumerate(self.mode["wallpapers"] if self.mode else []):
-            mon = "Wallpaper Engine decides" if wp["monitor"] < 0 else f"WE monitor {wp['monitor']}"
-            value = wp["value"]
-            if wp["type"] == "wallpaper":
-                title = self._wallpaper_title(value)
-                value = f"{title}   ({value})" if title else value
-            self.wp_tree.insert("", "end", iid=str(i), values=(mon, wp["type"], value))
-
-    @staticmethod
-    def _wallpaper_title(path: str) -> str:
-        if os.path.basename(path).lower() != "project.json":
-            return ""
-        try:
-            import json
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                return str(json.load(f).get("title", ""))
-        except (OSError, ValueError):
-            return ""
-
-    def _add_wallpaper(self, entry: dict):
-        if not self.mode:
-            return
-        self.mode["wallpapers"].append(entry)
-        self.mark_dirty()
-        self.refresh_wallpapers()
-
-    def add_wallpaper_library(self):
-        we = wallpaper.resolve_exe(self.cfg.get("wallpaper_engine_path", ""))
-        WallpaperPicker(self.root, we, self.monitors, self._add_wallpaper)
-
-    def add_wallpaper_file(self):
-        path = filedialog.askopenfilename(title="Choose a wallpaper (project.json, video, web page...)")
-        if path:
-            self._add_wallpaper({"type": "wallpaper", "value": os.path.normpath(path),
-                                 "monitor": self._ask_we_monitor()})
-
-    def add_wallpaper_playlist(self):
-        name = simpledialog.askstring("Playlist", "Name of the Wallpaper Engine playlist:", parent=self.root)
-        if name:
-            self._add_wallpaper({"type": "playlist", "value": name, "monitor": self._ask_we_monitor()})
-
-    def _ask_we_monitor(self, current: int = -1) -> int:
-        v = simpledialog.askinteger(
-            "Monitor", "Wallpaper Engine monitor number (0 = first).\nLeave empty or -1 to let Wallpaper "
-                       "Engine decide:", parent=self.root, initialvalue=current, minvalue=-1, maxvalue=16)
-        return -1 if v is None else v
-
-    def edit_wallpaper_monitor(self):
-        sel = self.wp_tree.selection()
-        if sel and self.mode:
-            wp = self.mode["wallpapers"][int(sel[0])]
-            wp["monitor"] = self._ask_we_monitor(wp["monitor"])
-            self.mark_dirty()
-            self.refresh_wallpapers()
-
-    def del_wallpaper(self):
-        sel = self.wp_tree.selection()
-        if sel and self.mode:
-            del self.mode["wallpapers"][int(sel[0])]
-            self.mark_dirty()
-            self.refresh_wallpapers()
-
-    def browse_we(self):
-        path = filedialog.askopenfilename(title="Find wallpaper64.exe", filetypes=[("Programs", "*.exe")])
-        if path:
-            self.we_var.set(os.path.normpath(path))
-
-    # ---------------------------------------------------------------- actions
     def redetect(self):
         self.monitors = winapi.get_monitors()
-        self.refresh_apps()
-        self.load_app_form()
-        self.status(f"Found {len(self.monitors)} monitor(s).")
+        self.render_main()
 
+    # ================================================================== save / test
     def hotkey_problems(self) -> list[str]:
         problems, seen = [], {}
         named = [("Next mode", self.cfg.get("hotkey", "")), ("Previous mode", self.cfg.get("previous_hotkey", ""))]
@@ -1140,25 +1122,35 @@ class Editor:
             config.save(self.cfg)
             if sys.platform == "win32":
                 from .daemon import autostart_command
-                winapi.set_autostart(self.autostart_var.get(), autostart_command())
+                winapi.set_autostart(self.autostart, autostart_command())
         except Exception as e:  # noqa: BLE001
             messagebox.showerror("Save failed", str(e))
             return False
         self.dirty = False
         self.root.title("ModeSwitch")
+        self.hide_unsaved_bar()
         if sys.platform == "win32" and not winapi.background_app_running():
             from .daemon import start_background_app
             start_background_app()
-            self.status("Saved, and started ModeSwitch in the background (see the tray).")
-        else:
-            self.status("Saved. The running ModeSwitch picks up changes automatically.")
+            if not self.settings_open:
+                self.root.after(1500, self.render_sidebar)
+        if not self.settings_open:
+            self.render_main()
         return True
+
+    def reset(self) -> None:
+        self.cfg = config.load()
+        self.autostart = winapi.get_autostart()
+        self.dirty = False
+        self.root.title("ModeSwitch")
+        self.mi = min(max(self.mi, 0), len(self.cfg["modes"]) - 1)
+        self.ai = 0 if self.mode and self.mode["apps"] else -1
+        self.build()
 
     def test_mode(self, launch_apps: bool = True):
         if not self.mode or not self.save():
             return
-        mode, cfg = copy.deepcopy(self.mode), copy.deepcopy(self.cfg)
-        self.status(f"Applying '{mode['name']}'...")
+        mode, cfg, mi = copy.deepcopy(self.mode), copy.deepcopy(self.cfg), self.mi
 
         def worker():
             try:
@@ -1168,21 +1160,21 @@ class Editor:
                     prev = cfg["modes"][cur] if 0 <= cur < len(cfg["modes"]) else None
                     prev_windows = [OpenedWindow.from_json(d) for d in state.get("opened", [])]
                     result = Switcher(cfg).apply(mode, prev, prev_windows)
-                    config.save_state({"current": self.mi, "opened": [w.to_json() for w in result.opened]})
-                    summary = ", ".join(result.summary)
+                    config.save_state({"current": mi, "opened": [w.to_json() for w in result.opened]})
+                    summary = ", ".join(result.summary) or "done"
                 else:
                     _, _, n = Switcher(cfg).place_apps(mode, launch_apps=False)
                     summary = f"arranged {n} open window(s)"
-                msg = f"Applied '{mode['name']}': {summary or 'done'}."
+                msg = f"{mode['name']}: {summary}."
             except Exception as e:  # noqa: BLE001
                 log.exception("test failed")
                 msg = f"Failed: {e}"
-            self.root.after(0, lambda: self.status(msg))
+            self.root.after(0, lambda: messagebox.showinfo("ModeSwitch", msg))
         threading.Thread(target=worker, daemon=True).start()
 
     def on_close(self):
         if self.dirty:
-            ans = messagebox.askyesnocancel("Unsaved changes", "Save changes before closing?")
+            ans = messagebox.askyesnocancel("Unsaved changes", "Save your changes before closing?")
             if ans is None:
                 return
             if ans and not self.save():
@@ -1192,6 +1184,6 @@ class Editor:
 
 def run_editor() -> None:
     winapi.set_dpi_aware()
-    root = tk.Tk()
+    root = ctk.CTk()
     Editor(root)
     root.mainloop()

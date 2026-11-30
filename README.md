@@ -50,6 +50,12 @@ you like. Tick **Start ModeSwitch with Windows** in the editor to start it at lo
 
 ## Editor
 
+The settings window works a lot like a chat app's layout. Your **modes are round icons**
+down the left edge; **+** adds one and **⚙** opens Settings. The sidebar lists the selected
+mode's sections, and the bottom panel shows whether ModeSwitch is running (▶ tests the
+mode). When you change something, a bar appears at the bottom: **Save changes** or **Reset**.
+The window follows your system theme, or you can force dark or light.
+
 - **Apps & layout**
   - *Add installed app...* lists everything in your Start menu plus Microsoft Store apps.
   - *Add websites...*: pick a browser (your default is detected) and a list of sites.

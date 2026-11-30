@@ -23,8 +23,14 @@ DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 APP_STATES = ("normal", "maximized", "minimized")
 
-# Colours used for modes (tray icon) and apps (layout editor)
+# Colours used for apps in the layout editor, and the default colour of each mode
 PALETTE = ["#4f8cff", "#ff7a59", "#2ec27e", "#c061cb", "#f5c211", "#33c7de", "#e01b24", "#9a9996"]
+MODE_COLORS = ["#6d6af5", "#ff7a59", "#35b37e", "#c061cb", "#f0b232", "#33c7de", "#e5484d",
+               "#9a9996", "#ff5fa2", "#4aa3ff"]
+
+
+def mode_color(mode: dict, index: int) -> str:
+    return mode.get("color") or MODE_COLORS[index % len(MODE_COLORS)]
 
 DEFAULT_APP = {
     "name": "",
@@ -52,6 +58,7 @@ DEFAULT_WALLPAPER = {
 
 DEFAULT_MODE = {
     "name": "New mode",
+    "color": "",                  # icon colour ("" = automatic)
     "hotkey": "",                 # optional hotkey that jumps straight to this mode
     "dnd": "unchanged",           # see DND_CHOICES
     "wallpapers": [],
