@@ -46,7 +46,7 @@ class Dialog(ctk.CTkToplevel):
         foot.pack(fill="x", side="bottom")
         foot.pack_propagate(False)
         if ok is not None:
-            button(foot, pal, ok_text, ok).pack(side="right", padx=(6, 16), pady=14)
+            button(foot, pal, ok_text, ok, "primary").pack(side="right", padx=(6, 16), pady=14)
         button(foot, pal, "Cancel", self.destroy, "ghost", width=90).pack(side="right", pady=14)
         self.footer = foot
         self.body = ctk.CTkFrame(self, fg_color="transparent")
@@ -289,6 +289,7 @@ class TimeDialog(Dialog):
             v = tk.BooleanVar(value=i < 5)
             ctk.CTkCheckBox(days, text=d, variable=v, width=56, checkbox_width=18, checkbox_height=18,
                             fg_color=pal["accent"], hover_color=pal["accent_hover"],
+                            checkmark_color=pal["accent_ink"], border_color=pal["line"],
                             text_color=pal["text"], font=font(12), corner_radius=4).pack(side="left")
             self.day_vars.append(v)
 

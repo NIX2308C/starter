@@ -175,7 +175,7 @@ class Switcher:
         log.info("=== %s mode %r ===", "undo: back to" if undo else "switching to", mode["name"])
         monitors = winapi.get_monitors()
         result = SwitchResult()
-        progress = progress or (lambda text: None)
+        progress = progress or (lambda text, step=0, total=0: None)
 
         if previous is not None and previous is not mode:
             if not undo:
@@ -222,7 +222,7 @@ class Switcher:
                    launch_apps: bool = True, progress=None) -> tuple[list[OpenedWindow], int, int]:
         """Returns (windows placed, how many were launched, how many were already open)."""
         monitors = monitors or winapi.get_monitors()
-        progress = progress or (lambda text: None)
+        progress = progress or (lambda text, step=0, total=0: None)
         launched = arranged = 0
         claimed: set[int] = set()
         placed: list[tuple[int, dict, Rect]] = []
@@ -233,7 +233,7 @@ class Switcher:
         # out) before the next app is launched.
         apps = mode.get("apps", [])
         for n, app in enumerate(apps, start=1):
-            progress(f"Opening {app.get('name') or 'app'} ({n}/{len(apps)})...")
+            progress(f"Opening {app.get('name') or 'app'}", n, len(apps))
             try:
                 win, was_launched = self._get_window(app, claimed, self.timeout_for(app), launch_apps)
             except Exception:

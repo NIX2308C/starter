@@ -86,9 +86,8 @@ class ModeSwitchDaemon:
             self._refresh_icon()
             banner = self.cfg.get("show_banner", True)
             if banner:
-                title = ("\u21a9  " if undo_layout is not None else "") + mode["name"]
-                first = "Undoing..." if undo_layout is not None else reason or "Switching..."
-                self.banner.show(title, first, config.mode_color(mode, index), hold=True)
+                first = "Switching back..." if undo_layout is not None else reason or "Switching..."
+                self.banner.show(mode["name"], first, hold=True, number=index + 1)
             if reason:
                 log.info("auto-switch: %s", reason)
             result = Switcher(self.cfg).apply(mode, prev, prev_windows, undo_layout=undo_layout,
@@ -99,16 +98,19 @@ class ModeSwitchDaemon:
                 self.undo = {"from": cur, "to": index, "time": time.time(),
                              "layout": result.closed_layout}
             if banner:
-                parts = (["undone"] if undo_layout is not None else []) + result.summary
-                if reason and undo_layout is None:
-                    parts.insert(0, reason)
-                text = "  \u00b7  ".join(parts) or f"Mode {index + 1} of {len(self.modes)}"
-                self.banner.finish(text[:1].upper() + text[1:],
-                                   float(self.cfg.get("banner_seconds", 2.0)))
+                seconds = float(self.cfg.get("banner_seconds", 2.0))
+                if undo_layout is not None:
+                    n = sum(1 for w in result.opened if w.app in undo_layout) or len(undo_layout)
+                    self.banner.finish(f"Restored {n} window{'s' if n != 1 else ''} where they were",
+                                       seconds, kind="undo")
+                else:
+                    parts = ([reason] if reason else []) + result.summary
+                    text = " \u00b7 ".join(parts) or f"Mode {index + 1} of {len(self.modes)}"
+                    self.banner.finish(text[:1].upper() + text[1:], seconds, kind="done")
         except Exception:
             log.exception("mode switch failed")
             if self.cfg.get("show_banner", True):
-                self.banner.finish("Something went wrong - see the log", 4)
+                self.banner.finish("Something went wrong - see the log", 4, kind="")
         finally:
             self.auto.resync(winapi.running_exes(), datetime.now())
             self.busy.release()

@@ -1,26 +1,43 @@
-"""Colour palettes shared by the editor and the banner (no UI-toolkit imports here)."""
+"""Colour palettes shared by the editor and the banner (no UI-toolkit imports here).
+
+Tokens follow the ModeSwitch editor design: a near-black ground with a lime accent
+(dark), and a warm off-white variant (light).
+"""
 from __future__ import annotations
 
 from . import winapi
 
-PALETTES = {
-    "dark": dict(
-        rail="#1b1c20", side="#232428", main="#2c2d32", card="#25262b", card_hover="#303137",
-        input="#1b1c20", border="#3a3b41", text="#e3e5ea", muted="#9a9ca5", faint="#6d6f78",
-        select="#3a3c43", hover="#33353b", divider="#1b1c20", accent="#6d6af5",
-        accent_hover="#5b58e0", accent_text="#ffffff", green="#35b37e", red="#e5484d",
-        red_hover="#c93b40", yellow="#f0b232", banner_bar="#111214",
-        mon_fill="#202126", mon_work="#33353b", mon_outline="#4a4c53", mon_number="#3d3f46",
-        name="dark"),
-    "light": dict(
-        rail="#e3e5e8", side="#f2f3f5", main="#ffffff", card="#f2f3f5", card_hover="#e8e9ec",
-        input="#e3e5e8", border="#d4d6da", text="#1f2023", muted="#5c5f66", faint="#80838a",
-        select="#d7d9dd", hover="#e6e7ea", divider="#dfe1e5", accent="#5b58e0",
-        accent_hover="#4a47c9", accent_text="#ffffff", green="#2e9d6c", red="#d93f44",
-        red_hover="#b93337", yellow="#c98a0b", banner_bar="#1f2023",
-        mon_fill="#c4c7cd", mon_work="#dfe1e5", mon_outline="#a3a7ae", mon_number="#c4c7cd",
-        name="light"),
-}
+_DARK = dict(
+    bg="#0f1012", panel="#17181b", panel2="#1e2024", line="#2b2d33", text="#ecece8",
+    muted="#9c9ea6", accent="#c8f24a", accent_hover="#b5dd3a", accent_ink="#0f1012",
+    accent_text="#c8f24a", stage="#121316", dot="#2a2c32", pill="#ecece8", pill_ink="#0f1012",
+    warn="#e08a00", danger="#ef6b6b", shadow="#000000",
+)
+_LIGHT = dict(
+    bg="#eeede8", panel="#fbfaf7", panel2="#f4f3ee", line="#d9d7cf", text="#17181b",
+    muted="#5d5f66", accent="#b9e32f", accent_hover="#a7d01f", accent_ink="#14170a",
+    accent_text="#3d5a00", stage="#e6e5df", dot="#cfcdc4", pill="#17181b", pill_ink="#f4f3ee",
+    warn="#b86f00", danger="#c94545", shadow="#9a988f",
+)
+
+
+def _with_aliases(p: dict, name: str) -> dict:
+    """Older keys used by the layout canvas and a few helpers, mapped onto the tokens."""
+    return dict(
+        p, name=name,
+        main=p["bg"], card=p["panel"], card_hover=p["panel2"], input=p["panel2"],
+        border=p["line"], select=p["panel2"], hover=p["panel2"], divider=p["line"],
+        faint=p["muted"],
+        mon_fill=p["panel"], mon_work=p["panel"], mon_outline=p["muted"], mon_number=p["line"],
+    )
+
+
+PALETTES = {"dark": _with_aliases(_DARK, "dark"), "light": _with_aliases(_LIGHT, "light")}
+
+# Colours for the apps of a mode (windows on the layout, numbers in the sequence).
+# Light pastels so the dark number/label text on them stays readable.
+APP_COLORS = ["#9db4ff", "#ffb38a", "#7fd8d0", "#f5a3c7", "#ffd479", "#b9a3ff", "#a3e3a1", "#ff9e9e"]
+APP_INK = "#0f1012"
 
 
 def resolve(theme: str) -> str:

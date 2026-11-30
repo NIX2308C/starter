@@ -7,14 +7,9 @@ from .config import PALETTE
 from .geometry import PRESETS, Monitor, Rect, bounding_box, monitor_for_rect, rect_to_fraction
 from .switcher import target_rect
 
-DEFAULT_COLORS = dict(main="#1e1f22", mon_fill="#2b2d31", mon_work="#383a40",
-                      mon_outline="#5c5f66", mon_number="#45474e", text="#e6e6e6", muted="#9a9ca3")
-
-
-def _shade(color: str, factor: float) -> str:
-    c = color.lstrip("#")
-    r, g, b = (int(c[i:i + 2], 16) for i in (0, 2, 4))
-    return "#%02x%02x%02x" % tuple(max(0, min(255, int(v * factor))) for v in (r, g, b))
+DEFAULT_COLORS = dict(stage="#121316", dot="#2a2c32", panel="#17181b", line="#2b2d33", bg="#0f1012",
+                      text="#ecece8", muted="#9c9ea6", accent_text="#c8f24a", ink="#0f1012")
+SANS, MONO = "Segoe UI", "Consolas"  # replaced by the editor with the bundled fonts
 
 
 def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
@@ -22,6 +17,8 @@ def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
     pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2, x2 - r, y2,
            x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
     return canvas.create_polygon(pts, smooth=True, **kw)
+
+
 EDGE = 7          # px (canvas) from an edge that counts as "grab the edge"
 SNAP_PX = 10      # snapping distance in canvas pixels
 MIN_SIZE = 120    # minimum window size in physical pixels
@@ -38,7 +35,7 @@ class LayoutCanvas(tk.Canvas):
         self.c = dict(DEFAULT_COLORS, **(colors or {}))
         self.app_colors = app_colors or PALETTE
         self.ui = scale  # display scaling (1.75 at 175%) for handles, line widths, etc.
-        super().__init__(master, bg=self.c["main"], highlightthickness=0, width=int(640 * scale),
+        super().__init__(master, bg=self.c["stage"], highlightthickness=0, width=int(640 * scale),
                          height=int(400 * scale))
         self.edge = EDGE * scale
         self.snap_px = SNAP_PX * scale
@@ -82,33 +79,45 @@ class LayoutCanvas(tk.Canvas):
         return x1, y1, x2, y2
 
     # ----------------------------------------------------------------- drawing
+    def _font(self, family: str, size_px: float, weight: str = "normal") -> tuple:
+        return (family, -max(1, round(size_px * self.ui)), weight)
+
     def redraw(self) -> None:
         self.delete("all")
-        if not self.monitors:
-            self.create_text(20, 20, text="No monitors detected", fill=self.c["text"], anchor="nw")
-            return
+        u = self.ui
         W, H = max(self.winfo_width(), 50), max(self.winfo_height(), 50)
+        # dotted stage
+        step = 16 * u
+        y = step / 2
+        while y < H:
+            x = step / 2
+            while x < W:
+                self.create_rectangle(x, y, x + max(1, u), y + max(1, u), fill=self.c["dot"], outline="")
+                x += step
+            y += step
+        if not self.monitors:
+            self.create_text(W / 2, H / 2, text="No monitors detected", fill=self.c["muted"],
+                             font=self._font(SANS, 13))
+            return
         self.bbox = bounding_box([m.rect for m in self.monitors])
-        pad = 20 * self.ui
-        self.scale = min((W - 2 * pad) / self.bbox.width, (H - 2 * pad) / self.bbox.height)
+        pad, label_h = 22 * u, 24 * u
+        self.scale = min((W - 2 * pad) / self.bbox.width, (H - 2 * pad - label_h) / self.bbox.height)
         self.ox = (W - self.bbox.width * self.scale) / 2
-        self.oy = (H - self.bbox.height * self.scale) / 2
+        self.oy = (H - label_h - self.bbox.height * self.scale) / 2
 
         for m in self.monitors:
             x1, y1, x2, y2 = self.canvas_rect(m.rect)
-            _round_rect(self, x1, y1, x2, y2, 10 * self.ui, fill=self.c["mon_fill"],
-                        outline=self.c["mon_outline"], width=2 * self.ui)
-            wx1, wy1, wx2, wy2 = self.canvas_rect(m.work)
-            inset = 3 * self.ui
-            _round_rect(self, wx1 + inset, wy1 + inset, wx2 - inset, wy2 - inset, 7 * self.ui,
-                        fill=self.c["mon_work"], outline="")
-            size = max(10, int(min(x2 - x1, y2 - y1) / 2.5))
-            self.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=str(m.index + 1),
-                             fill=self.c["mon_number"], font=("Segoe UI", -size, "bold"))
-            self.create_text(x1 + 10 * self.ui, y2 - 6 * self.ui, anchor="sw", fill=self.c["muted"],
-                             font=("Segoe UI", 8),
-                             text=f"{m.index + 1}: {m.rect.width}x{m.rect.height}"
-                                  + ("  primary" if m.primary else ""))
+            gap = 6 * u  # visual gap between touching monitors
+            x1, x2 = x1 + gap / 2, x2 - gap / 2
+            _round_rect(self, x1, y1, x2, y2, 6 * u, fill=self.c["panel"], outline=self.c["muted"], width=2 * u)
+            # centre guide, as on the main monitor in the design
+            self.create_line((x1 + x2) / 2, y1 + 2 * u, (x1 + x2) / 2, y2 - 2 * u, fill=self.c["line"], dash=(3, 3))
+            tag = f"M{m.index + 1}" + ("  Main" if m.primary else "")
+            t = self.create_text(x1, y2 + 14 * u, anchor="w", text=tag, fill=self.c["text"],
+                                 font=self._font(MONO, 11, "bold"))
+            bx = self.bbox_text_right(t) + 8 * u
+            self.create_text(bx, y2 + 14 * u, anchor="w", text=f"{m.rect.width}\u00d7{m.rect.height}",
+                             fill=self.c["muted"], font=self._font(MONO, 11))
 
         order = [i for i in range(len(self.apps)) if i != self.selected]
         if 0 <= self.selected < len(self.apps):
@@ -119,6 +128,10 @@ class LayoutCanvas(tk.Canvas):
                 self._draw_grid(monitor_for_rect(self.monitors, self.app_rect(i)))
             self._draw_app(i)
 
+    def bbox_text_right(self, item) -> float:
+        b = tk.Canvas.bbox(self, item)  # self.bbox holds the monitors' bounding Rect
+        return b[2] if b else 0
+
     def _draw_grid(self, m: Monitor) -> None:
         for k in range(1, self.grid):
             x = m.work.left + m.work.width * k / self.grid
@@ -127,7 +140,7 @@ class LayoutCanvas(tk.Canvas):
             _, cy = self.to_canvas(0, y)
             wx1, wy1, wx2, wy2 = self.canvas_rect(m.work)
             strong = (k * 2) % self.grid == 0
-            color = self.c["text"] if strong else self.c["muted"]
+            color = self.c["muted"] if strong else self.c["line"]
             self.create_line(cx, wy1, cx, wy2, fill=color, dash=(2, 3))
             self.create_line(wx1, cy, wx2, cy, fill=color, dash=(2, 3))
 
@@ -135,40 +148,35 @@ class LayoutCanvas(tk.Canvas):
         app = self.apps[i]
         x1, y1, x2, y2 = self.canvas_rect(self.app_rect(i))
         u = self.ui
-        inset = 2 * u
+        inset = 3 * u  # the panel-coloured border between windows
         x1, y1, x2, y2 = x1 + inset, y1 + inset, x2 - inset, y2 - inset
         color = self.app_colors[i % len(self.app_colors)]
         sel = i == self.selected
         state = app.get("state", "normal")
-        r = 6 * u
+        r = 3 * u
+        ink = self.c["ink"]
+        if sel:
+            o = 3 * u
+            _round_rect(self, x1 - o, y1 - o, x2 + o, y2 + o, r + o, fill=self.c["accent_text"], outline="")
+            _round_rect(self, x1 - o + 2 * u, y1 - o + 2 * u, x2 + o - 2 * u, y2 + o - 2 * u, r + 1,
+                        fill=self.c["panel"], outline="")
         if state == "minimized":
             _round_rect(self, x1, y1, x2, y2, r, fill="", outline=color, width=2 * u, dash=(6, 4))
-            text_color = color
+            ink = color
         else:
-            # window body with a darker title bar, like a real window
             _round_rect(self, x1, y1, x2, y2, r, fill=color, outline="")
-            bar = min(18 * u, (y2 - y1) / 3)
-            _round_rect(self, x1, y1, x2, y1 + bar + r, r, fill=_shade(color, 0.72), outline="")
-            self.create_rectangle(x1, y1 + bar, x2, min(y2, y1 + bar + r + 1), fill=color, outline="")
-            for k in range(3):  # window buttons
-                cx = x2 - (8 + k * 9) * u
-                if cx - 3 * u > x1:
-                    self.create_oval(cx - 2.5 * u, y1 + bar / 2 - 2.5 * u, cx + 2.5 * u, y1 + bar / 2 + 2.5 * u,
-                                     fill=_shade(color, 1.35), outline="")
-            text_color = "#ffffff"
-        if sel:
-            _round_rect(self, x1 - 2 * u, y1 - 2 * u, x2 + 2 * u, y2 + 2 * u, r + 2 * u,
-                        fill="", outline=self.c["text"], width=2 * u)
-        name = f"{i + 1}  {app.get('name') or 'App'}"
-        self.create_text(x1 + 8 * u, y1 + 2 * u, anchor="nw", text=name, width=max(20, x2 - x1 - 40 * u),
-                         fill=text_color, font=("Segoe UI", 9, "bold"))
+        title = f"{i + 1} \u00b7 {app.get('name') or 'App'}"
+        self.create_text(x1 + 6 * u, y1 + 9 * u, anchor="w", text=title, fill=ink,
+                         font=self._font(MONO, 10, "bold"), width=max(10, x2 - x1 - 8 * u))
         if state != "normal":
-            self.create_text((x1 + x2) / 2, (y1 + y2) / 2 + 6 * u, text=state.capitalize(),
-                             fill=text_color, font=("Segoe UI", 9))
-        if sel and state == "normal":
-            k = 4 * u
-            for hx, hy in ((x1, y1), (x2, y1), (x1, y2), (x2, y2)):
-                self.create_oval(hx - k, hy - k, hx + k, hy + k, fill="#ffffff", outline=_shade(color, 0.6))
+            self.create_text((x1 + x2) / 2, (y1 + y2) / 2 + 6 * u, text=state, fill=ink,
+                             font=self._font(MONO, 11))
+        if sel:
+            k = 4.5 * u
+            for hx, hy in ((x1 - 3 * u, y1 - 3 * u), (x2 + 3 * u, y1 - 3 * u),
+                           (x1 - 3 * u, y2 + 3 * u), (x2 + 3 * u, y2 + 3 * u)):
+                self.create_rectangle(hx - k, hy - k, hx + k, hy + k, fill=self.c["bg"],
+                                      outline=self.c["accent_text"], width=2 * u)
 
     # ----------------------------------------------------------------- hit testing
     def _hit(self, cx: float, cy: float) -> tuple[int, str]:

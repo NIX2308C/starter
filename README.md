@@ -51,17 +51,19 @@ you like. Tick **Start ModeSwitch with Windows** in the editor to start it at lo
 
 ## Editor
 
-The settings window works a lot like a chat app's layout. Your **modes are round icons**
-down the left edge; **+** adds one and **⚙** opens Settings. The sidebar lists the selected
-mode's sections, and the bottom panel shows whether ModeSwitch is running (▶ tests the
-mode). When you change something, a bar appears at the bottom: **Save changes** or **Reset**.
-The window follows your system theme, or you can force dark or light.
+The settings window shows your **modes as cards** along the top: each card has its number,
+name, jump hotkey and a thumbnail of its layout, and **New** adds one. The tabs below switch
+between the selected mode's sections, the slider icon at the top right opens Settings, and
+**Test mode** (bottom right) runs the mode right away. When you change something a pill appears
+at the bottom: **Save changes** or **Reset**. Dark, light or follow Windows.
 
-- **Apps & layout**
-  - *Add installed app...* lists everything in your Start menu plus Microsoft Store apps.
-  - *Add websites...*: pick a browser (your default is detected) and a list of sites.
-  - *Add open window...* copies a running window, including where it is now.
-  - *Add program file...* picks any .exe or shortcut.
+- **Apps & layout**: the *Launch sequence* on the left is the order apps open in; the *Layout*
+  shows where each window goes, with exact X / Y / Width / Height (in pixels) and a
+  *Maximized* switch below it, and the selected app's details under that.
+  - *Add app, site or window* → *Installed app...* lists everything in your Start menu plus Microsoft Store apps.
+  - *Websites...*: pick a browser (your default is detected) and a list of sites.
+  - *From an open window...* copies a running window, including where it is now.
+  - *Program file...* picks any .exe or shortcut.
   - Drag boxes on the monitor picture to move them; drag edges to resize. **Shift** turns
     snapping off, **double-click** maximizes, **right-click** gives presets.
   - Apps open **in list order**: each window must appear before the next app starts.
@@ -122,3 +124,6 @@ ModeSwitch.exe dnd priority    test Do Not Disturb (alarms | priority | off)
 ```
 
 Tests: `python -m unittest discover -s tests`
+
+Fonts: Space Grotesk and JetBrains Mono are bundled under the SIL Open Font License
+(see `modeswitch/fonts/*-OFL.txt`).

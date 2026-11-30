@@ -40,7 +40,7 @@ jobs:
         run: |
           python packaging/make_icon.py
           python -m PyInstaller --noconfirm --clean --onefile --windowed --name ModeSwitch `
-            --icon packaging/ModeSwitch.ico --paths . --hidden-import pystray._win32 --collect-data customtkinter `
+            --icon packaging/ModeSwitch.ico --paths . --hidden-import pystray._win32 --hidden-import PIL._tkinter_finder --hidden-import PIL.ImageTk --collect-data customtkinter --collect-data modeswitch `
             --collect-submodules modeswitch packaging/entry.py
 
       - name: Self-test the built exe (spawns itself like a second launch does)

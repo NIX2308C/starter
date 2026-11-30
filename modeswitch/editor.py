@@ -1,4 +1,4 @@
-"""The ModeSwitch editor: a rail of modes, a sidebar of sections and a content area."""
+"""The ModeSwitch editor: top bar, a deck of mode cards, section tabs and the workspace."""
 from __future__ import annotations
 
 import copy
@@ -13,27 +13,28 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import __version__, config, palettes, style, ui, wallpaper, winapi
+from . import __version__, config, fonts, layout_canvas, palettes, style, ui, wallpaper, winapi
 from .config import MODE_COLORS, mode_color
 from .dialogs import (InstalledAppPicker, ProgramPicker, TimeDialog, WallpaperPicker, WebsitesDialog,
                       WindowPicker, ask_text, record_hotkey)
 from .geometry import monitor_for_rect, rect_to_fraction, resolve_monitor
 from .hotkeys import normalize_hotkey
 from .layout_canvas import LayoutCanvas
-from .style import (NavItem, RailIcon, Tooltip, button, card, entry, font, label, option_menu,
-                    segmented, switch, textbox)
-from .switcher import OpenedWindow, Switcher, window_matches
+from .palettes import APP_COLORS, APP_INK
+from .style import (CanvasWidget, DashedButton, ModeCard, Tooltip, button, card, entry, field, font, icon,
+                    label, mono, option_menu, px_font, round_outline, round_rect, segmented, switch, textbox)
+from .switcher import OpenedWindow, Switcher, target_rect, window_matches
 
 log = logging.getLogger(__name__)
 
 SECTIONS = [
-    ("apps", "▦", "Apps & layout", "Which apps open, in what order, and where each window goes."),
-    ("wallpaper", "◩", "Wallpaper", "Wallpaper Engine wallpapers or playlists for this mode."),
-    ("notify", "◉", "Notifications", "Do Not Disturb while this mode is on."),
-    ("auto", "↻", "Auto-switch", "Switch to this mode by itself - at set times, or when a program starts."),
-    ("enter", "→", "When entering", "Extra things to do when this mode starts."),
-    ("leave", "←", "When leaving", "What happens when you switch away from this mode."),
-    ("mode", "⚙", "Mode settings", "Name, colour, hotkey and order of this mode."),
+    ("apps", "Apps & layout", "Which apps open, in what order, and where each window goes."),
+    ("wallpaper", "Wallpaper", "Wallpaper Engine wallpapers or playlists for this mode."),
+    ("notify", "Notifications", "Do Not Disturb while this mode is on."),
+    ("auto", "Auto-switch", "Switch to this mode by itself - at set times, or when a program starts."),
+    ("enter", "When entering", "Extra things to do when this mode starts."),
+    ("leave", "When leaving", "What happens when you switch away from this mode."),
+    ("mode", "Mode settings", "Name, colour, hotkey and order of this mode."),
 ]
 SETTINGS_PAGES = [("hotkeys", "Hotkeys"), ("appearance", "Appearance"), ("behavior", "Behavior"),
                   ("wallpaper", "Wallpaper Engine"), ("about", "About")]
@@ -43,20 +44,106 @@ DND_OPTIONS = [
     ("priority", "Priority only", "Only apps in your Windows priority list get through - e.g. Discord."),
     ("alarms", "Silence everything", "Nothing gets through except alarms."),
 ]
-STATE_NAMES = {"normal": "Normal", "maximized": "Maximized", "minimized": "Minimized"}
-
-
-def initials(name: str) -> str:
-    words = [w for w in name.replace("-", " ").split() if w]
-    if not words:
-        return "?"
-    if len(words) == 1:
-        return words[0][:2].capitalize() if len(words[0]) > 1 else words[0].upper()
-    return (words[0][0] + words[1][0]).upper()
+WAIT_CHOICES = [("Automatic", 0), ("10 s", 10), ("30 s", 30), ("1 min", 60), ("2 min", 120), ("5 min", 300)]
+PAUSE_CHOICES = [("No pause", 0), ("1 s", 1), ("2 s", 2), ("5 s", 5), ("10 s", 10)]
+KEY_NAMES = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "windows": "Win"}
 
 
 def pretty_hotkey(combo: str) -> str:
-    return " + ".join(k.capitalize() for k in combo.split("+")) if combo else ""
+    return " + ".join(KEY_NAMES.get(k, k.capitalize()) for k in combo.split("+")) if combo else ""
+
+
+def keycaps(combo: str) -> list[str]:
+    return [KEY_NAMES.get(k, k.upper() if len(k) == 1 else k.capitalize()) for k in combo.split("+")] if combo else []
+
+
+def app_color(i: int) -> str:
+    return APP_COLORS[i % len(APP_COLORS)]
+
+
+class SequenceList(CanvasWidget):
+    """The 'Launch sequence': numbered circles joined by a line, each with its app row."""
+
+    ROW, GAP = 56, 12
+
+    def __init__(self, master, pal, apps: list[dict], selected: int, monitors, on_pick):
+        n = len(apps)
+        h = max(1, n * self.ROW + max(0, n - 1) * self.GAP) + 4
+        super().__init__(master, pal, 340, h, pal["bg"])
+        self.apps, self.selected, self.monitors, self.on_pick = apps, selected, monitors, on_pick
+        self.hover_row = -1
+        self.configure(cursor="hand2")
+        self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda e: self._set_hover(-1))
+        self.bind("<Button-1>", self._click)
+        self.draw()
+
+    def _row_at(self, y: float) -> int:
+        step = (self.ROW + self.GAP) * self.s
+        i = int((y - 2) // step)
+        within = (y - 2) - i * step
+        return i if 0 <= i < len(self.apps) and within <= self.ROW * self.s else -1
+
+    def _motion(self, e):
+        self._set_hover(self._row_at(e.y))
+
+    def _set_hover(self, i: int):
+        if i != self.hover_row:
+            self.hover_row = i
+            self.draw()
+
+    def _click(self, e):
+        i = self._row_at(e.y)
+        if i >= 0:
+            self.on_pick(i)
+
+    def draw(self):
+        p, s = self.pal, self.s
+        self.delete("all")
+        W = max(self.winfo_width(), int(300 * s))
+        step = (self.ROW + self.GAP) * s
+        for i, a in enumerate(self.apps):
+            top = 2 + i * step
+            cy = top + 26 * s
+            if i < len(self.apps) - 1:  # connector to the next circle
+                self.create_line(14 * s, cy + 14 * s, 14 * s, cy + step - 14 * s, fill=p["line"], width=max(1, round(2 * s)))
+            # number circle with a ring in the page colour
+            r = 14 * s
+            self.create_oval(14 * s - r - 4 * s, cy - r - 4 * s, 14 * s + r + 4 * s, cy + r + 4 * s, fill=p["bg"], outline="")
+            self.create_oval(14 * s - r, cy - r, 14 * s + r, cy + r, fill=app_color(i), outline="")
+            self.create_text(14 * s, cy, text=str(i + 1), fill=APP_INK, font=px_font(style.MONO, 12, "bold"))
+            # row
+            x1, x2 = 40 * s, W - 2
+            sel = i == self.selected
+            fill = p["panel2"] if (i == self.hover_row and not sel) else p["panel"]
+            round_rect(self, x1, top, x2, top + self.ROW * s, 12 * s, fill=fill,
+                       outline=p["accent_text"] if sel else p["line"], width=max(1, round((2 if sel else 1) * s)))
+            self.create_text(x1 + 12 * s, top + 19 * s, anchor="w", text=a.get("name") or "App",
+                             fill=p["text"], font=px_font(style.SANS, 14, "bold"))
+            sub = self._subtitle(a)
+            max_chars = int((x2 - x1 - 80 * s) / (6.7 * s))
+            if len(sub) > max_chars > 3:
+                sub = sub[:max_chars - 1] + "…"
+            self.create_text(x1 + 12 * s, top + 38 * s, anchor="w", text=sub, fill=p["muted"],
+                             font=px_font(style.MONO, 11))
+            chip = self._monitor_chip(a)
+            cw = (len(chip) * 7 + 14) * s
+            round_outline(self, x2 - 12 * s - cw, top + 17 * s, x2 - 12 * s, top + 39 * s, 6 * s, fill=p["line"])
+            self.create_text(x2 - 12 * s - cw / 2, top + 28 * s, text=chip, fill=p["muted"],
+                             font=px_font(style.MONO, 11, "bold"))
+
+    @staticmethod
+    def _subtitle(a: dict) -> str:
+        if a.get("urls"):
+            return f"{len(a['urls'])} website{'s' if len(a['urls']) != 1 else ''}"
+        path = a.get("path", "")
+        return a.get("match_exe") or (path if "://" in path else ntpath.basename(path)) or "no program set"
+
+    def _monitor_chip(self, a: dict) -> str:
+        if not self.monitors:
+            return "M?"
+        return f"M{resolve_monitor(self.monitors, a.get('monitor', ''), a.get('monitor_index')).index + 1}"
 
 
 class Editor:
@@ -76,11 +163,14 @@ class Editor:
             self.cfg["wallpaper_engine_path"] = wallpaper.find_wallpaper_engine()
 
         ui.init_scaling(root)
+        sans, mono_family = fonts.families(root)
+        style.set_families(sans, mono_family)
+        layout_canvas.SANS, layout_canvas.MONO = sans, mono_family
         root.title("ModeSwitch")
-        w = min(1360, int(root.winfo_screenwidth() / max(ui.SCALE, 1) * 0.92))
-        h = min(860, int(root.winfo_screenheight() / max(ui.SCALE, 1) * 0.88))
+        w = min(1320, int(root.winfo_screenwidth() / max(ui.SCALE, 1) * 0.92))
+        h = min(940, int(root.winfo_screenheight() / max(ui.SCALE, 1) * 0.88))
         root.geometry(f"{w}x{h}")
-        root.minsize(1080, 640)
+        root.minsize(1080, 680)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Control-s>", lambda e: self.save())
         root.bind("<Escape>", lambda e: self.close_settings() if self.settings_open else None)
@@ -97,17 +187,17 @@ class Editor:
         return m["apps"][self.ai] if m and 0 <= self.ai < len(m["apps"]) else None
 
     def changed(self, rerender: str = "") -> None:
-        """Something in self.cfg changed: show the unsaved bar and optionally re-render parts."""
+        """Something in self.cfg changed: show the unsaved pill and optionally re-render parts."""
         if not self.dirty:
             self.dirty = True
             self.root.title("ModeSwitch • unsaved changes")
             self.show_unsaved_bar()
         if self.settings_open:
             return
-        if "rail" in rerender:
-            self.render_rail()
-        if "side" in rerender:
-            self.render_sidebar()
+        if "rail" in rerender or "deck" in rerender:
+            self.render_deck()
+        if "side" in rerender or "tabs" in rerender:
+            self.render_tabs()
         if "main" in rerender:
             self.render_main()
 
@@ -118,155 +208,204 @@ class Editor:
         self.unsaved = None
         self.pal = p = palettes.palette(self.cfg.get("theme", "system"))
         ctk.set_appearance_mode(p["name"])
-        self.root.configure(fg_color=p["main"])
+        self.root.configure(fg_color=p["bg"])
         self.root.after(20, lambda: style.dark_titlebar(self.root, p))
         if self.settings_open:
             self.build_settings()
             return
-        self.rail = tk.Frame(self.root, bg=p["rail"], width=int(72 * ui.SCALE))
-        self.rail.pack(side="left", fill="y")
-        self.rail.pack_propagate(False)
-        self.side = ctk.CTkFrame(self.root, fg_color=p["side"], corner_radius=0, width=250)
-        self.side.pack(side="left", fill="y")
-        self.side.pack_propagate(False)
-        self.main = ctk.CTkFrame(self.root, fg_color=p["main"], corner_radius=0)
-        self.main.pack(side="left", fill="both", expand=True)
-        self.render_rail()
-        self.render_sidebar()
+        self.top = ctk.CTkFrame(self.root, fg_color=p["bg"], corner_radius=0, height=56)
+        self.top.pack(fill="x")
+        self.top.pack_propagate(False)
+        self.deck = ctk.CTkFrame(self.root, fg_color=p["bg"], corner_radius=0)
+        self.deck.pack(fill="x")
+        self.tabs = ctk.CTkFrame(self.root, fg_color=p["bg"], corner_radius=0)
+        self.tabs.pack(fill="x")
+        self.main = ctk.CTkFrame(self.root, fg_color=p["bg"], corner_radius=0)
+        self.main.pack(fill="both", expand=True)
+        self.render_top()
+        self.render_deck()
+        self.render_tabs()
         self.render_main()
+        self.test_btn = button(self.root, p, "Test mode", lambda: self.test_mode(True), "outline",
+                               icon_name="play", icon_size=13, height=42, corner_radius=21,
+                               fg_color=p["panel"], font=font(13, "bold"), width=130)
+        self.test_btn.place(relx=1.0, rely=1.0, x=-28, y=-24, anchor="se")
         if self.dirty:
             self.show_unsaved_bar()
 
-    # ------------------------------------------------------------------ rail
-    def render_rail(self) -> None:
-        p = self.pal
-        for w in self.rail.winfo_children():
+    # ------------------------------------------------------------------ top bar
+    def render_top(self) -> None:
+        p, s = self.pal, ui.SCALE
+        for w in self.top.winfo_children():
             w.destroy()
-        tk.Frame(self.rail, bg=p["rail"], height=8).pack()
-        self.rail_icons = []
+        logo = tk.Canvas(self.top, width=int(22 * s), height=int(22 * s), bg=p["bg"], highlightthickness=0)
+        k = 22 * s / 24
+        round_rect(logo, 2 * k, 2 * k, 15 * k, 15 * k, 3 * k, fill=p["accent"], outline="")
+        round_outline(logo, 9 * k, 9 * k, 22 * k, 22 * k, 3 * k, fill=p["text"], width=max(1, round(2 * k)))
+        logo.pack(side="left", padx=(28, 10))
+        label(self.top, p, "ModeSwitch", font=font(16, "bold")).pack(side="left")
+        gear = button(self.top, p, "", self.open_settings, "outline", icon_name="sliders", icon_size=16,
+                      width=34, height=34, corner_radius=10)
+        gear.pack(side="right", padx=(16, 28))
+        Tooltip(gear, lambda: "Settings", p)
+        running = winapi.background_app_running()
+        label(self.top, p, "running in tray" if running else "not running — Save starts it",
+              font=mono(12), text_color=p["muted"]).pack(side="right")
+        dot = tk.Canvas(self.top, width=int(8 * s), height=int(8 * s), bg=p["bg"], highlightthickness=0)
+        dot.create_oval(0, 0, 8 * s, 8 * s, fill=p["accent_text"] if running else p["muted"], outline="")
+        dot.pack(side="right", padx=(0, 8))
+
+    # ------------------------------------------------------------------ mode deck
+    def render_deck(self) -> None:
+        p, s = self.pal, ui.SCALE
+        for w in self.deck.winfo_children():
+            w.destroy()
+        # A canvas that scrolls sideways (mouse wheel) when there are more modes than fit.
+        host = tk.Canvas(self.deck, height=int(88 * s), bg=p["bg"], highlightthickness=0, bd=0)
+        host.pack(fill="x", padx=28, pady=(4, 16))
+        row = tk.Frame(host, bg=p["bg"])
+        host.create_window(0, 0, window=row, anchor="nw")
+        row.bind("<Configure>", lambda e: host.configure(scrollregion=host.bbox("all")))
+        scroll = lambda e: host.xview_scroll(-1 if (getattr(e, "delta", 0) > 0 or e.num == 4) else 1, "units")  # noqa: E731
         for i, m in enumerate(self.cfg["modes"]):
             hk = config.effective_mode_hotkey(self.cfg, i)
-            tip = m["name"] + (f"   ({pretty_hotkey(hk)})" if hk else "")
-            icon = RailIcon(self.rail, p, ui.SCALE, initials(m["name"]), mode_color(m, i),
-                            lambda i=i: self.select_mode(i), tooltip=tip)
-            icon.set_selected(i == self.mi)
-            icon.pack()
-            self.rail_icons.append(icon)
-        tk.Frame(self.rail, bg=p["select"], height=2, width=int(32 * ui.SCALE)).pack(pady=6)
-        RailIcon(self.rail, p, ui.SCALE, "+", p["green"], self.add_mode, tooltip="Add a mode",
-                 kind="add").pack()
-        RailIcon(self.rail, p, ui.SCALE, "⚙", p["accent"], self.open_settings, tooltip="Settings",
-                 kind="settings").pack(side="bottom", pady=(0, 8))
+            c = ModeCard(row, p, i + 1, m["name"], keycaps(hk), self._thumb(m), i == self.mi,
+                         lambda i=i: self.select_mode(i), p["bg"])
+            c.pack(side="left", padx=(0, 12))
+            for w in (c,):
+                w.bind("<MouseWheel>", scroll)
+                w.bind("<Shift-MouseWheel>", scroll)
+        new = DashedButton(row, p, "New", self.add_mode, 88, 88, p["bg"], vertical=True, radius=14)
+        new.pack(side="left")
+        Tooltip(new, lambda: "Add a mode", p)
+        host.bind("<MouseWheel>", scroll)
 
-    # ------------------------------------------------------------------ sidebar
-    def render_sidebar(self) -> None:
+    def _thumb(self, m: dict) -> list:
+        """Rects (fractions of the main monitor) of the mode's windows, for the card thumbnail."""
+        if not self.monitors:
+            return []
+        placed = [(i, a) + target_rect(a, self.monitors) for i, a in enumerate(m["apps"])
+                  if a.get("state") != "minimized"]
+        if not placed:
+            return []
+        # show the monitor most of this mode's windows are on
+        counts: dict[int, int] = {}
+        for _, _, mon, _ in placed:
+            counts[mon.index] = counts.get(mon.index, 0) + 1
+        shown = max(counts, key=lambda k: (counts[k], k == next((x.index for x in self.monitors if x.primary), 0)))
+        out = []
+        for i, a, mon, rect in placed:
+            if mon.index != shown:
+                continue
+            w = mon.work
+            out.append(((rect.left - w.left) / w.width, (rect.top - w.top) / w.height,
+                        rect.width / w.width, rect.height / w.height, app_color(i)))
+        return out
+
+    # ------------------------------------------------------------------ tabs
+    def render_tabs(self) -> None:
         p = self.pal
-        for w in self.side.winfo_children():
+        for w in self.tabs.winfo_children():
             w.destroy()
-        head = ctk.CTkFrame(self.side, fg_color="transparent", height=52)
-        head.pack(fill="x")
-        head.pack_propagate(False)
-        m = self.mode
-        self.side_title = label(head, p, m["name"] if m else "No modes yet", "head")
-        self.side_title.pack(side="left", padx=16)
-        if m:
-            hk = config.effective_mode_hotkey(self.cfg, self.mi)
-            if hk:
-                ctk.CTkLabel(head, text=pretty_hotkey(hk).replace(" + ", "+"), font=font(10, "bold"),
-                             fg_color=p["rail"], text_color=p["muted"], corner_radius=4,
-                             height=20).pack(side="right", padx=12)
-        tk.Frame(self.side, bg=p["divider"], height=2).pack(fill="x")
+        bar = ctk.CTkFrame(self.tabs, fg_color="transparent")
+        bar.pack(fill="x", padx=28)
+        tk.Frame(self.tabs, bg=p["line"], height=1).pack(fill="x")
+        for key, title, _ in SECTIONS:
+            count = len(self.mode["apps"]) if (key == "apps" and self.mode) else None
+            self._tab(bar, key, title, count).pack(side="right" if key == "mode" else "left", padx=(0, 4))
 
-        # bottom status panel
-        panel_bg = p["rail"] if p["name"] == "dark" else p["card_hover"]
-        panel = tk.Frame(self.side, bg=panel_bg, height=int(64 * ui.SCALE))
-        panel.pack(fill="x", side="bottom")
-        panel.pack_propagate(False)
-        running = winapi.background_app_running()
-        d = int(12 * ui.SCALE)
-        dot = tk.Canvas(panel, width=d + 2, height=d + 2, highlightthickness=0, bg=panel_bg)
-        dot.create_oval(1, 1, d, d, fill=p["green"] if running else p["faint"], outline="")
-        dot.pack(side="left", padx=(14, 8))
-        txt = ctk.CTkFrame(panel, fg_color=panel_bg)
-        txt.pack(side="left", fill="x", expand=True)
-        label(txt, p, "ModeSwitch", font=font(13, "bold"), fg_color=panel_bg).pack(anchor="w")
-        label(txt, p, "Running in the tray" if running else "Not running - Save starts it", "faint",
-              fg_color=panel_bg).pack(anchor="w")
-        test = button(panel, p, "▶", lambda: self.test_mode(True), "secondary", width=36,
-                      bg_color=panel_bg)
-        test.pack(side="right", padx=(0, 12))
-        Tooltip(test, lambda: "Test this mode now", p)
-
-        nav = ctk.CTkFrame(self.side, fg_color="transparent")
-        nav.pack(fill="both", expand=True, padx=8, pady=(14, 0))
-        label(nav, p, "THIS MODE", "caps").pack(fill="x", padx=8, pady=(0, 4))
-        self.nav_items = {}
-        for key, icon, text, _ in SECTIONS:
-            item = NavItem(nav, p, icon, text, lambda k=key: self.select_section(k))
-            item.pack(fill="x", pady=1)
-            item.set_selected(key == self.section)
-            self.nav_items[key] = item
+    def _tab(self, parent, key: str, title: str, count) -> ctk.CTkFrame:
+        p = self.pal
+        active = key == self.section
+        box = ctk.CTkFrame(parent, fg_color="transparent", corner_radius=8, height=44)
+        inner = ctk.CTkFrame(box, fg_color="transparent")
+        inner.pack(fill="both", expand=True, padx=14)
+        text = label(inner, p, title, font=font(14, "bold" if active else "normal"),
+                     text_color=p["text"] if active else p["muted"])
+        text.pack(side="left", pady=(10, 8))
+        widgets = [box, inner, text]
+        if count is not None:
+            badge = ctk.CTkLabel(inner, text=str(count), font=mono(11, "bold"), corner_radius=5, height=18,
+                                 width=22, fg_color=p["accent"] if active else p["line"],
+                                 text_color=p["accent_ink"] if active else p["muted"])
+            badge.pack(side="left", padx=(8, 0))
+            widgets.append(badge)
+        line = tk.Frame(box, bg=p["accent"] if active else p["bg"], height=2)
+        line.pack(side="bottom", fill="x")
+        for w in widgets:
+            w.bind("<Button-1>", lambda e, k=key: self.select_section(k))
+            if not active:
+                w.bind("<Enter>", lambda e, t=text: t.configure(text_color=p["text"]))
+                w.bind("<Leave>", lambda e, t=text: t.configure(text_color=p["muted"]))
+            w.configure(cursor="hand2")
+        return box
 
     def select_section(self, key: str) -> None:
         self.section = key
-        for k, item in self.nav_items.items():
-            item.set_selected(k == key)
+        self.render_tabs()
         self.render_main()
 
     def select_mode(self, i: int) -> None:
         self.mi = i
         self.ai = 0 if self.mode and self.mode["apps"] else -1
-        for n, icon in enumerate(self.rail_icons):
-            icon.set_selected(n == i)
-        self.render_sidebar()
+        self.render_deck()
+        self.render_tabs()
         self.render_main()
 
-    # ------------------------------------------------------------------ main area
+    # ------------------------------------------------------------------ workspace
     def render_main(self) -> None:
         p = self.pal
         for w in self.main.winfo_children():
-            if w is not self.unsaved:
-                w.destroy()
-        key, _, title, desc = next(s for s in SECTIONS if s[0] == self.section)
-        head = ctk.CTkFrame(self.main, fg_color="transparent", height=52)
-        head.pack(fill="x")
-        head.pack_propagate(False)
-        label(head, p, title, "head").pack(side="left", padx=(20, 10))
-        tk.Frame(head, bg=p["border"], width=1, height=24).pack(side="left", pady=14)
-        label(head, p, desc, "muted").pack(side="left", padx=10)
-        self.head_actions = ctk.CTkFrame(head, fg_color="transparent")
-        self.head_actions.pack(side="right", padx=12)
-        tk.Frame(self.main, bg=p["divider"], height=2).pack(fill="x")
+            w.destroy()
         if not self.mode:
             body = ctk.CTkFrame(self.main, fg_color="transparent")
             body.pack(fill="both", expand=True)
             label(body, p, "No modes yet", "title", anchor="center").pack(pady=(120, 6))
-            label(body, p, "Click the + on the left to make your first mode.", "muted", anchor="center").pack()
+            label(body, p, "Click New above to make your first mode.", "muted", anchor="center").pack()
             return
-        if key == "apps":
+        if self.section == "apps":
             self.render_apps()
         else:
-            body = ctk.CTkScrollableFrame(self.main, fg_color=p["main"], scrollbar_button_color=p["select"],
-                                          scrollbar_button_hover_color=p["faint"])
-            body.pack(fill="both", expand=True, padx=(20, 8), pady=(16, 80 if self.dirty else 16))
+            key, title, desc = next(x for x in SECTIONS if x[0] == self.section)
+            body = ctk.CTkScrollableFrame(self.main, fg_color=p["bg"], scrollbar_button_color=p["line"],
+                                          scrollbar_button_hover_color=p["muted"])
+            body.pack(fill="both", expand=True, padx=(28, 12), pady=(20, 0))
+            head = ctk.CTkFrame(body, fg_color="transparent")
+            head.pack(fill="x", pady=(0, 14))
+            label(head, p, title, font=font(15, "bold")).pack(anchor="w")
+            label(head, p, desc, "muted").pack(anchor="w")
             getattr(self, f"render_{key}")(body)
-        if self.unsaved is not None:
-            self.unsaved.lift()
+            ctk.CTkFrame(body, fg_color="transparent", height=80).pack()  # room for the floating buttons
+        self._lift_floating()
 
-    # ------------------------------------------------------------------ unsaved bar
+    def _lift_floating(self) -> None:
+        for w in (getattr(self, "test_btn", None), self.unsaved):
+            if w is not None:
+                try:
+                    w.lift()
+                except tk.TclError:
+                    pass
+
+    # ------------------------------------------------------------------ unsaved pill
     def show_unsaved_bar(self) -> None:
-        p = self.pal
-        host = self.settings_content_host if self.settings_open else self.main
+        p, s = self.pal, ui.SCALE
         if self.unsaved is not None and self.unsaved.winfo_exists():
             self.unsaved.lift()
             return
-        bar = ctk.CTkFrame(host, fg_color=p["banner_bar"], corner_radius=10, height=56)
-        label(bar, p, "Careful — you have unsaved changes!", font=font(13, "bold"),
-              text_color="#f2f3f5").pack(side="left", padx=16)
-        button(bar, p, "Save changes", self.save, "success", width=120).pack(side="right", padx=(6, 12), pady=10)
+        host = self.root
+        bar = ctk.CTkFrame(host, fg_color=p["pill"], corner_radius=25, height=50, bg_color=p["bg"])
+        dot = tk.Canvas(bar, width=int(8 * s), height=int(8 * s), bg=p["pill"], highlightthickness=0)
+        dot.create_oval(0, 0, 8 * s, 8 * s, fill=p["warn"], outline="")
+        dot.pack(side="left", padx=(20, 10))
+        label(bar, p, "Unsaved changes", font=font(13, "bold"), text_color=p["pill_ink"],
+              fg_color=p["pill"]).pack(side="left")
+        ctk.CTkButton(bar, text="Save changes", command=self.save, fg_color=p["accent"], hover_color=p["accent_hover"],
+                      text_color=p["accent_ink"], font=font(13, "bold"), corner_radius=17, height=34,
+                      width=124, bg_color=p["pill"]).pack(side="right", padx=(4, 8), pady=8)
         ctk.CTkButton(bar, text="Reset", command=self.reset, fg_color="transparent", hover=False,
-                      text_color="#f2f3f5", font=font(13), width=60).pack(side="right")
-        bar.place(relx=0.5, rely=1.0, y=-14, anchor="s", relwidth=0.94)
+                      text_color=p["pill_ink"], font=ctk.CTkFont(family=style.SANS, size=13, underline=True),
+                      width=60, bg_color=p["pill"]).pack(side="right", padx=(14, 0))
+        bar.place(relx=0.5, rely=1.0, y=-24, anchor="s")
         self.unsaved = bar
 
     def hide_unsaved_bar(self) -> None:
@@ -281,112 +420,117 @@ class Editor:
     # ------------------------------------------------------------------ apps & layout
     def render_apps(self) -> None:
         p = self.pal
-        button(self.head_actions, p, "Arrange open windows", lambda: self.test_mode(False), "secondary",
-               width=170).pack(side="right")
         body = ctk.CTkFrame(self.main, fg_color="transparent")
-        body.pack(fill="both", expand=True, padx=20, pady=(16, 80 if self.dirty else 16))
-        left = ctk.CTkScrollableFrame(body, fg_color=p["main"], width=360, scrollbar_button_color=p["select"],
-                                      scrollbar_button_hover_color=p["faint"])
+        body.pack(fill="both", expand=True, padx=(28, 12), pady=(20, 0))
+
+        # left: launch sequence
+        left = ctk.CTkScrollableFrame(body, fg_color=p["bg"], width=340, scrollbar_button_color=p["line"],
+                                      scrollbar_button_hover_color=p["muted"])
         left.pack(side="left", fill="y")
-        right = ctk.CTkFrame(body, fg_color="transparent")
-        right.pack(side="left", fill="both", expand=True, padx=(16, 0))
-
-        lst = card(left, p, "Apps · opened in this order")
+        label(left, p, "Launch sequence", font=font(15, "bold")).pack(anchor="w")
+        label(left, p, "Runs top to bottom. Each window must appear before the next app starts.", "muted",
+              wraplength=330, justify="left").pack(anchor="w", pady=(2, 14))
         apps = self.mode["apps"]
-        if not apps:
-            label(lst, p, "No apps yet. Add the apps this mode should open.", "faint").pack(anchor="w", pady=(0, 8))
-        for i, a in enumerate(apps):
-            self._app_row(lst, i, a)
-        add = button(lst, p, "+  Add app", None, "primary")
-        add.configure(command=lambda: self._add_menu(add))
-        add.pack(fill="x", pady=(8, 0))
-        if self.app:
-            self._app_form(left)
+        if apps:
+            SequenceList(left, p, apps, self.ai, self.monitors, self._pick_app).pack(fill="x")
+        else:
+            label(left, p, "No apps yet.", "muted").pack(anchor="w")
+        add = DashedButton(left, p, "Add app, site or window", None, 300, 42, p["bg"], fill_width=True)
+        add.command = lambda: self._add_menu(add)
+        add.bind("<Button-1>", lambda e: self._add_menu(add))
+        add.bind("<Enter>", lambda e: add._hover(True))
+        add.bind("<Leave>", lambda e: add._hover(False))
+        add.configure(cursor="hand2")
+        add.pack(fill="x", padx=(40, 2), pady=(14, 90))
 
-        tools = ctk.CTkFrame(right, fg_color="transparent")
-        tools.pack(fill="x")
-        label(tools, p, "Drag to move · drag edges to resize · Shift: no snapping · "
-                        "double-click: maximize · right-click: presets", "faint").pack(side="left")
-        frame = ctk.CTkFrame(right, fg_color=p["card"], corner_radius=12)
-        frame.pack(fill="both", expand=True, pady=(8, 8))
-        self.canvas = LayoutCanvas(frame, on_select=self._on_canvas_select, on_change=self._on_canvas_change,
+        # right: layout + selected app
+        right = ctk.CTkScrollableFrame(body, fg_color=p["bg"], scrollbar_button_color=p["line"],
+                                       scrollbar_button_hover_color=p["muted"])
+        right.pack(side="left", fill="both", expand=True, padx=(20, 0))
+        self._layout_card(right)
+        if self.app:
+            self._app_card(right)
+        ctk.CTkFrame(right, fg_color="transparent", height=80).pack()
+
+    def _layout_card(self, parent) -> None:
+        p = self.pal
+
+        def actions(head):
+            b = button(head, p, "", self.redetect, "outline", icon_name="refresh", width=30, height=30)
+            b.pack(side="right")
+            Tooltip(b, lambda: "Re-detect monitors", p)
+            button(head, p, "Copy from open windows", self.capture, "outline", icon_name="copy", height=30,
+                   font=font(12)).pack(side="right", padx=(10, 10))
+            button(head, p, "Arrange open windows", lambda: self.test_mode(False), "outline", icon_name="arrange",
+                   height=30, font=font(12)).pack(side="right")
+
+        body = card(parent, p, "Layout", actions=actions)
+        stage = ctk.CTkFrame(body, fg_color=p["stage"], corner_radius=12)
+        stage.pack(fill="x")
+        self.canvas = LayoutCanvas(stage, on_select=self._on_canvas_select, on_change=self._on_canvas_change,
                                    grid=int(self.cfg.get("grid", 12)), scale=ui.SCALE,
-                                   colors={**p, "main": p["card"]}, app_colors=config.PALETTE)
-        self.canvas.pack(fill="both", expand=True, padx=10, pady=10)
-        self.canvas.set_data(self.monitors, apps, self.ai)
-        # Re-render the list/form only once the mouse is released, so a drag isn't interrupted.
+                                   colors={"stage": p["stage"], "dot": p["dot"], "panel": p["panel"],
+                                           "line": p["line"], "bg": p["bg"], "text": p["text"],
+                                           "muted": p["muted"], "accent_text": p["accent_text"], "ink": APP_INK},
+                                   app_colors=APP_COLORS)
+        self.canvas.configure(height=int(270 * ui.SCALE))
+        self.canvas.pack(fill="x", padx=6, pady=6)
+        self.canvas.set_data(self.monitors, self.mode["apps"], self.ai)
         self._render_on_release = False
         self.canvas.bind("<ButtonRelease-1>", self._canvas_released, add="+")
-        row = ctk.CTkFrame(right, fg_color="transparent")
-        row.pack(fill="x")
-        button(row, p, "Copy positions from open windows", self.capture, "secondary").pack(side="left")
-        button(row, p, "Re-detect monitors", self.redetect, "ghost", width=150).pack(side="right")
+        label(body, p, "Drag to move · drag edges to resize · Shift: no snapping · double-click: "
+                       "maximize · right-click: presets", "muted").pack(anchor="w", pady=(8, 0))
 
-    def _app_row(self, parent, i: int, a: dict) -> None:
-        p = self.pal
-        sel = i == self.ai
-        row = ctk.CTkFrame(parent, fg_color=p["select"] if sel else "transparent", corner_radius=6, height=46)
-        row.pack(fill="x", pady=1)
-        row.pack_propagate(False)
-        badge = ctk.CTkLabel(row, text=str(i + 1), width=28, height=28, corner_radius=8,
-                             fg_color=config.PALETTE[i % len(config.PALETTE)], text_color="#ffffff",
-                             font=font(12, "bold"))
-        badge.pack(side="left", padx=(8, 10))
-        txt = ctk.CTkFrame(row, fg_color="transparent")
-        txt.pack(side="left", fill="x", expand=True)
-        name = label(txt, p, a["name"] or "App", font=font(13, "bold"))
-        name.pack(anchor="w")
-        if a.get("urls"):
-            sub = f"{len(a['urls'])} website{'s' if len(a['urls']) != 1 else ''}"
-        else:
-            path = a.get("path", "")
-            sub = a.get("match_exe") or (path if "://" in path else ntpath.basename(path)) or "no program set"
-        if a.get("state") != "normal":
-            sub += f"  ·  {a['state']}"
-        small = label(txt, p, sub, "faint")
-        small.pack(anchor="w")
-        for w in (row, badge, txt, name, small):
-            w.bind("<Button-1>", lambda e, i=i: self._pick_app(i))
-            if not sel:
-                w.bind("<Enter>", lambda e, r=row: r.configure(fg_color=p["hover"]))
-                w.bind("<Leave>", lambda e, r=row: r.configure(fg_color="transparent"))
+        a = self.app
+        if not a:
+            return
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.pack(fill="x", pady=(10, 0))
+        self.pos_vars = {}
+        self._pos_updating = False
+        maxed = a.get("state") == "maximized"
+        px = self._pixels(a)
+        for k, title in (("x", "X"), ("y", "Y"), ("w", "Width"), ("h", "Height")):
+            var = tk.StringVar(value=str(px[k]))
+            var.trace_add("write", lambda *_x, k=k: self._on_pos_edit(k))
+            box, e = field(row, p, title, var, monospace=True, width=78, height=32)
+            if maxed:
+                e.configure(state="disabled", text_color=p["muted"])
+            box.pack(side="left", padx=(0, 10))
+            self.pos_vars[k] = var
+        mx = tk.BooleanVar(value=maxed)
+        sw = switch(row, p, "", mx, command=lambda: self._set_state("maximized" if mx.get() else "normal"))
+        sw.configure(width=44)
+        sw.pack(side="right", pady=(18, 0))
+        label(row, p, "Maximized", font=font(13)).pack(side="right", padx=(0, 10), pady=(18, 0))
 
-    def _pick_app(self, i: int) -> None:
-        self.ai = i
-        self.render_main()
+    def _pixels(self, a: dict) -> dict:
+        """The app's rect in pixels relative to its monitor's usable area (what the fields show)."""
+        if not self.monitors:
+            return {"x": 0, "y": 0, "w": 0, "h": 0}
+        mon, r = target_rect(a, self.monitors)
+        return {"x": r.left - mon.work.left, "y": r.top - mon.work.top, "w": r.width, "h": r.height}
 
-    def _add_menu(self, anchor_widget) -> None:
-        p = self.pal
-        menu = tk.Menu(self.root, tearoff=False, bg=p["card"], fg=p["text"], activebackground=p["accent"],
-                       activeforeground="#ffffff", bd=0, font=(style.FAMILY, 11))
-        menu.add_command(label="  Installed app...", command=self.add_app_installed)
-        menu.add_command(label="  Websites...", command=self.add_websites)
-        menu.add_command(label="  From an open window...", command=self.add_app_window)
-        menu.add_command(label="  Program file...", command=self.add_app_file)
-        try:
-            menu.tk_popup(anchor_widget.winfo_rootx(), anchor_widget.winfo_rooty() + anchor_widget.winfo_height())
-        finally:
-            menu.grab_release()
-
-    def _field(self, parent, title: str, value: str, on_change) -> ctk.CTkEntry:
-        label(parent, self.pal, title.upper(), "caps").pack(anchor="w", pady=(8, 3))
-        var = tk.StringVar(value=value)
-        var.trace_add("write", lambda *_: on_change(var.get()))
-        e = entry(parent, self.pal, var)
-        e.pack(fill="x")
-        return e
-
-    def _app_form(self, parent) -> None:
-        p, a = self.pal, self.app
-        body = card(parent, p, "Selected app")
-        top = ctk.CTkFrame(body, fg_color="transparent")
-        top.pack(fill="x")
-        for text, cmd, tip in (("✕", self.del_app, "Remove"), ("▼", lambda: self.move_app(1), "Move down"),
-                               ("▲", lambda: self.move_app(-1), "Move up")):
-            b = button(top, p, text, cmd, "ghost", width=34, font=font(12))
+    def _app_card(self, parent) -> None:
+        p, a, i = self.pal, self.app, self.ai
+        outer = ctk.CTkFrame(parent, fg_color=p["panel"], corner_radius=16, border_width=1, border_color=p["line"])
+        outer.pack(fill="x", pady=(0, 16))
+        head = ctk.CTkFrame(outer, fg_color="transparent")
+        head.pack(fill="x", padx=18, pady=(14, 0))
+        ctk.CTkLabel(head, text=str(i + 1), width=24, height=24, corner_radius=12, fg_color=app_color(i),
+                     text_color=APP_INK, font=mono(12, "bold")).pack(side="left", padx=(0, 10))
+        label(head, p, a["name"] or "App", font=font(15, "bold")).pack(side="left")
+        for name, cmd, tip, kind in (("trash", self.del_app, "Remove app", "danger"),
+                                     ("down", lambda: self.move_app(1), "Move down", "ghost"),
+                                     ("up", lambda: self.move_app(-1), "Move up", "ghost")):
+            b = button(head, p, "", cmd, kind, icon_name=name, icon_size=16, width=30, height=30)
             b.pack(side="right")
             Tooltip(b, lambda t=tip: t, p)
-        label(top, p, a["name"] or "App", font=font(14, "bold")).pack(side="left")
+
+        grid = ctk.CTkFrame(outer, fg_color="transparent")
+        grid.pack(fill="x", padx=18, pady=(12, 16))
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="f")
 
         def set_key(key, redraw=False):
             def f(v):
@@ -396,103 +540,110 @@ class Editor:
                     self.canvas.redraw()
             return f
 
-        self._field(body, "Name", a["name"], set_key("name", True))
-        label(body, p, "PROGRAM", "caps").pack(anchor="w", pady=(8, 3))
-        prog = ctk.CTkFrame(body, fg_color="transparent")
-        prog.pack(fill="x")
-        self.path_var = tk.StringVar(value=a["path"])
-        self.path_var.trace_add("write", lambda *_: set_key("path")(self.path_var.get()))
-        entry(prog, p, self.path_var).pack(side="left", fill="x", expand=True)
-        button(prog, p, "Browse", self.browse_app_path, "secondary", width=70).pack(side="left", padx=(6, 0))
-        if a.get("urls"):
-            sites = ctk.CTkFrame(body, fg_color="transparent")
-            sites.pack(fill="x", pady=(8, 0))
-            label(sites, p, f"{len(a['urls'])} websites open as tabs", "muted").pack(side="left")
-            button(sites, p, "Edit websites", self.edit_websites, "secondary", width=110).pack(side="right")
-        self._field(body, "Arguments", a["args"], set_key("args"))
-        find = ctk.CTkFrame(body, fg_color="transparent")
-        find.pack(fill="x")
-        c1 = ctk.CTkFrame(find, fg_color="transparent")
-        c2 = ctk.CTkFrame(find, fg_color="transparent")
-        c1.pack(side="left", fill="x", expand=True, padx=(0, 4))
-        c2.pack(side="left", fill="x", expand=True, padx=(4, 0))
-        self._field(c1, "Window exe", a["match_exe"], set_key("match_exe"))
-        self._field(c2, "Title contains", a["match_title"], set_key("match_title"))
+        def text_field(r, c, title, key, monospace=False, span=1, placeholder=""):
+            var = tk.StringVar(value=a.get(key, ""))
+            var.trace_add("write", lambda *_: set_key(key, key == "name")(var.get()))
+            box, _e = field(grid, p, title, var, monospace=monospace, placeholder_text=placeholder)
+            box.grid(row=r, column=c, columnspan=span, sticky="ew", padx=(0 if c == 0 else 6, 0 if c + span == 3 else 6),
+                     pady=(0, 12))
+            return var
 
-        label(body, p, "MONITOR", "caps").pack(anchor="w", pady=(10, 3))
-        mon = option_menu(body, p, [m.label for m in self.monitors] or ["(none)"], command=self._on_monitor_pick)
+        text_field(0, 0, "Name", "name")
+        mon_box = ctk.CTkFrame(grid, fg_color="transparent")
+        label(mon_box, p, "Monitor", "caps").pack(anchor="w", pady=(0, 5))
+        names = [self._monitor_name(m) for m in self.monitors] or ["(none)"]
+        mon = option_menu(mon_box, p, names, command=self._on_monitor_pick)
         mon.pack(fill="x")
         if self.monitors:
-            mon.set(resolve_monitor(self.monitors, a["monitor"], a["monitor_index"]).label)
-        label(body, p, "WINDOW", "caps").pack(anchor="w", pady=(10, 3))
-        st = segmented(body, p, list(STATE_NAMES.values()), command=self._on_state_pick)
-        st.pack(fill="x")
-        st.set(STATE_NAMES.get(a["state"], "Normal"))
+            mon.set(self._monitor_name(resolve_monitor(self.monitors, a["monitor"], a["monitor_index"])))
+        mon_box.grid(row=0, column=1, sticky="ew", padx=6, pady=(0, 12))
+        wait_box = ctk.CTkFrame(grid, fg_color="transparent")
+        label(wait_box, p, "Wait up to", "caps").pack(anchor="w", pady=(0, 5))
+        auto = "Automatic (2 min)" if Switcher(self.cfg).timeout_for(dict(a, max_wait=0)) >= 60 else "Automatic (20 s)"
+        wait_labels = [auto if v == 0 else t for t, v in WAIT_CHOICES]
+        wait = option_menu(wait_box, p, wait_labels,
+                           command=lambda v: (a.__setitem__("max_wait", float(WAIT_CHOICES[wait_labels.index(v)][1])),
+                                              self.changed()))
+        wait.pack(fill="x")
+        cur = next((j for j, (_, v) in enumerate(WAIT_CHOICES) if v == int(a.get("max_wait") or 0)), 0)
+        wait.set(wait_labels[cur])
+        wait_box.grid(row=0, column=2, sticky="ew", padx=(6, 0), pady=(0, 12))
 
-        label(body, p, "POSITION (% OF THE SCREEN)", "caps").pack(anchor="w", pady=(10, 3))
-        pos = ctk.CTkFrame(body, fg_color="transparent")
-        pos.pack(fill="x")
-        self.pos_vars = {}
-        self._pos_updating = False
-        for k, title in (("x", "Left"), ("y", "Top"), ("w", "Width"), ("h", "Height")):
-            col = ctk.CTkFrame(pos, fg_color="transparent")
-            col.pack(side="left", fill="x", expand=True, padx=(0, 6))
-            var = tk.StringVar(value=self._pct(a[k]))
-            var.trace_add("write", lambda *_x, k=k: self._on_pos_edit(k))
-            entry(col, p, var, width=60).pack(fill="x")
-            label(col, p, title, "faint", anchor="center").pack(fill="x")
-            self.pos_vars[k] = var
+        prog = ctk.CTkFrame(grid, fg_color="transparent")
+        label(prog, p, "Program", "caps").pack(anchor="w", pady=(0, 5))
+        prow = ctk.CTkFrame(prog, fg_color="transparent")
+        prow.pack(fill="x")
+        self.path_var = tk.StringVar(value=a["path"])
+        self.path_var.trace_add("write", lambda *_: set_key("path")(self.path_var.get()))
+        entry(prow, p, self.path_var, monospace=True).pack(side="left", fill="x", expand=True)
+        button(prow, p, "Browse", self.browse_app_path, "outline", width=84).pack(side="left", padx=(8, 0))
+        if a.get("urls"):
+            button(prow, p, f"Websites ({len(a['urls'])})", self.edit_websites, "outline",
+                   width=120).pack(side="left", padx=(8, 0))
+        prog.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(0, 12))
 
-        opts = ctk.CTkFrame(body, fg_color="transparent")
-        opts.pack(fill="x", pady=(10, 0))
+        text_field(2, 0, "Arguments", "args", monospace=True, placeholder="None")
+        text_field(2, 1, "Window exe", "match_exe", monospace=True)
+        text_field(2, 2, "Title contains", "match_title", monospace=True, placeholder="Any")
+
+        opts = ctk.CTkFrame(grid, fg_color="transparent")
+        opts.grid(row=3, column=0, columnspan=3, sticky="ew")
         for key, text in (("always_launch", "Always open a new window"), ("focus", "Focus it when done")):
             var = tk.BooleanVar(value=bool(a.get(key)))
-            switch(opts, p, text, var, command=lambda k=key, v=var: set_key(k)(bool(v.get()))).pack(anchor="w", pady=3)
-        waits = ctk.CTkFrame(body, fg_color="transparent")
-        waits.pack(fill="x", pady=(6, 0))
-        for key, title, hint in (("max_wait", "Wait up to (s)", "0 = auto (2 min for games)"),
-                                 ("wait_seconds", "Then pause (s)", "before the next app")):
-            col = ctk.CTkFrame(waits, fg_color="transparent")
-            col.pack(side="left", fill="x", expand=True, padx=(0, 6))
-            label(col, p, title.upper(), "caps").pack(anchor="w", pady=(0, 3))
-            var = tk.StringVar(value=f"{a.get(key, 0):g}")
+            switch(opts, p, text, var, command=lambda k=key, v=var: set_key(k)(bool(v.get()))).pack(side="left",
+                                                                                                    padx=(0, 22))
+        pause_labels = [t for t, _ in PAUSE_CHOICES]
+        pause = option_menu(opts, p, pause_labels, width=110,
+                            command=lambda v: (a.__setitem__("wait_seconds",
+                                                             float(PAUSE_CHOICES[pause_labels.index(v)][1])),
+                                               self.changed()))
+        pause.set(next((t for t, v in PAUSE_CHOICES if v == int(a.get("wait_seconds") or 0)), "No pause"))
+        pause.pack(side="right")
+        label(opts, p, "Then", "muted").pack(side="right", padx=(0, 8))
 
-            def setter(*_x, key=key, var=var):
-                try:
-                    a[key] = max(0.0, float(var.get() or 0))
-                except ValueError:
-                    return
-                self.changed()
-            var.trace_add("write", setter)
-            entry(col, p, var).pack(fill="x")
-            label(col, p, hint, "faint").pack(anchor="w")
+    def _monitor_name(self, m) -> str:
+        return f"{m.index + 1} · {'Main' if m.primary else 'Monitor'} ({m.rect.width}×{m.rect.height})"
 
-    @staticmethod
-    def _pct(v: float) -> str:
-        return f"{v * 100:.1f}".rstrip("0").rstrip(".")
+    def _pick_app(self, i: int) -> None:
+        self.ai = i
+        self.render_main()
+
+    def _add_menu(self, anchor_widget) -> None:
+        p = self.pal
+        menu = tk.Menu(self.root, tearoff=False, bg=p["panel"], fg=p["text"], activebackground=p["accent"],
+                       activeforeground=p["accent_ink"], bd=0, font=px_font(style.SANS, 13))
+        menu.add_command(label="  Installed app...", command=self.add_app_installed)
+        menu.add_command(label="  Websites...", command=self.add_websites)
+        menu.add_command(label="  From an open window...", command=self.add_app_window)
+        menu.add_command(label="  Program file...", command=self.add_app_file)
+        try:
+            menu.tk_popup(anchor_widget.winfo_rootx(), anchor_widget.winfo_rooty() + anchor_widget.winfo_height())
+        finally:
+            menu.grab_release()
 
     def _on_pos_edit(self, key: str) -> None:
-        if self._pos_updating or not self.app:
+        if self._pos_updating or not self.app or not self.monitors:
             return
         try:
-            v = float(self.pos_vars[key].get()) / 100
+            v = float(self.pos_vars[key].get())
         except ValueError:
             return
-        self.app[key] = min(max(v, 0.0), 1.0)
+        mon = resolve_monitor(self.monitors, self.app["monitor"], self.app["monitor_index"])
+        size = mon.work.width if key in ("x", "w") else mon.work.height
+        self.app[key] = min(max(v / max(size, 1), 0.0), 1.0)
         self.changed()
         self.canvas.redraw()
 
     def _on_monitor_pick(self, value: str) -> None:
-        m = next((m for m in self.monitors if m.label == value), None)
+        m = next((m for m in self.monitors if self._monitor_name(m) == value), None)
         if m and self.app:
             self.app["monitor"], self.app["monitor_index"] = m.device, m.index
-            self.changed()
-            self.canvas.redraw()
+            self.changed("main deck")
 
-    def _on_state_pick(self, value: str) -> None:
+    def _set_state(self, state: str) -> None:
         if self.app:
-            self.app["state"] = next(k for k, v in STATE_NAMES.items() if v == value)
-            self.changed("main")
+            self.app["state"] = state
+            self.changed("main deck")
 
     def _on_canvas_select(self, i: int) -> None:
         if i >= 0 and i != self.ai:
@@ -504,7 +655,7 @@ class Editor:
         self.ai = i
         self.changed()
         self._render_on_release = False
-        self.root.after(1, self.render_main)
+        self.root.after(1, lambda: (self.render_main(), self.render_deck()))
 
     def _canvas_released(self, _e=None) -> None:
         if self._render_on_release:
@@ -538,9 +689,9 @@ class Editor:
             om.pack(side="right", padx=4)
         btns = ctk.CTkFrame(lst, fg_color="transparent")
         btns.pack(fill="x", pady=(10, 0))
-        button(btns, p, "+  From my library", self.add_wallpaper_library).pack(side="left")
-        button(btns, p, "+  File", self.add_wallpaper_file, "secondary", width=90).pack(side="left", padx=6)
-        button(btns, p, "+  Playlist", self.add_wallpaper_playlist, "secondary", width=110).pack(side="left")
+        button(btns, p, "From my library", self.add_wallpaper_library, "primary", icon_name="plus").pack(side="left")
+        button(btns, p, "File", self.add_wallpaper_file, "outline", icon_name="plus", width=90).pack(side="left", padx=6)
+        button(btns, p, "Playlist", self.add_wallpaper_playlist, "outline", icon_name="plus", width=110).pack(side="left")
         if not wallpaper.resolve_exe(self.cfg.get("wallpaper_engine_path", "")):
             warn = card(body, p, "Wallpaper Engine not found")
             label(warn, p, "Set where wallpaper64.exe is in Settings → Wallpaper Engine.", "muted").pack(anchor="w")
@@ -634,7 +785,7 @@ class Editor:
             label(row, p, item["time"], font=font(18, "bold"), width=80).pack(side="left", padx=(14, 6), pady=8)
             label(row, p, self._days_label(item["days"]), "muted").pack(side="left")
             button(row, p, "✕", lambda i=i: self.del_time(i), "ghost", width=34).pack(side="right", padx=6)
-        button(t, p, "+  Add a time", self.add_time, width=140).pack(anchor="w", pady=(10, 0))
+        button(t, p, "Add a time", self.add_time, "primary", icon_name="plus", width=140).pack(anchor="w", pady=(10, 0))
 
         a = card(body, p, "When a program starts", "One program per line, e.g. steam.exe or "
                  "VALORANT-Win64-Shipping.exe")
@@ -731,9 +882,7 @@ class Editor:
 
         def set_name(*_):
             m["name"] = var.get()
-            self.side_title.configure(text=m["name"] or "Untitled")
-            self.changed()
-            self.render_rail()
+            self.changed("deck")
         var.trace_add("write", set_name)
         entry(c, p, var).pack(fill="x")
 
@@ -754,8 +903,7 @@ class Editor:
 
         def set_hk(*_):
             m["hotkey"] = hk.get().strip()
-            self.changed()
-            self.render_rail()
+            self.changed("deck")
         hk.trace_add("write", set_hk)
         entry(row, p, hk, width=240).pack(side="left")
         button(row, p, "Record", lambda: record_hotkey(self.root, p, hk.set), "secondary",
@@ -777,7 +925,7 @@ class Editor:
 
     def _set_color(self, col: str):
         self.mode["color"] = col
-        self.changed("rail main")
+        self.changed("deck main")
 
     # ================================================================== settings page
     def open_settings(self, page: str = "") -> None:
@@ -791,47 +939,64 @@ class Editor:
         self.build()
 
     def build_settings(self) -> None:
-        p = self.pal
-        nav_bg = tk.Frame(self.root, bg=p["side"])
-        nav_bg.pack(side="left", fill="y")
-        nav = ctk.CTkFrame(nav_bg, fg_color=p["side"], corner_radius=0, width=230)
-        nav.pack(side="right", fill="y", padx=(60, 0))
+        p, s = self.pal, ui.SCALE
+        nav = ctk.CTkFrame(self.root, fg_color=p["panel"], corner_radius=0, width=270)
+        nav.pack(side="left", fill="y")
         nav.pack_propagate(False)
-        label(nav, p, "MODESWITCH SETTINGS", "caps").pack(fill="x", padx=14, pady=(48, 6))
+        tk.Frame(self.root, bg=p["line"], width=1).pack(side="left", fill="y")
+        brand = ctk.CTkFrame(nav, fg_color="transparent")
+        brand.pack(fill="x", padx=24, pady=(22, 26))
+        logo = tk.Canvas(brand, width=int(22 * s), height=int(22 * s), bg=p["panel"], highlightthickness=0)
+        k = 22 * s / 24
+        round_rect(logo, 2 * k, 2 * k, 15 * k, 15 * k, 3 * k, fill=p["accent"], outline="")
+        round_outline(logo, 9 * k, 9 * k, 22 * k, 22 * k, 3 * k, fill=p["text"], width=max(1, round(2 * k)))
+        logo.pack(side="left", padx=(0, 10))
+        label(brand, p, "Settings", font=font(16, "bold")).pack(side="left")
         self.settings_nav = {}
         for key, text in SETTINGS_PAGES:
-            item = NavItem(nav, p, "", text, lambda k=key: self._settings_select(k))
-            item.pack(fill="x", padx=6, pady=1)
-            item.set_selected(key == self.settings_page)
-            self.settings_nav[key] = item
-        content = ctk.CTkFrame(self.root, fg_color=p["main"], corner_radius=0)
+            b = ctk.CTkButton(nav, text=text, anchor="w", height=38, corner_radius=8, font=font(14),
+                              command=lambda k=key: self._settings_select(k))
+            b.pack(fill="x", padx=14, pady=1)
+            self.settings_nav[key] = b
+        self._paint_settings_nav()
+
+        content = ctk.CTkFrame(self.root, fg_color=p["bg"], corner_radius=0)
         content.pack(side="left", fill="both", expand=True)
         self.settings_content_host = content
-        self.settings_body = ctk.CTkScrollableFrame(content, fg_color=p["main"], width=720,
-                                                    scrollbar_button_color=p["select"])
-        self.settings_body.pack(side="left", fill="y", padx=(40, 0), pady=(40, 0))
+        self.settings_body = ctk.CTkScrollableFrame(content, fg_color=p["bg"], width=720,
+                                                    scrollbar_button_color=p["line"],
+                                                    scrollbar_button_hover_color=p["muted"])
+        self.settings_body.pack(side="left", fill="y", padx=(48, 0), pady=(28, 0))
         close = ctk.CTkFrame(content, fg_color="transparent")
-        close.place(relx=1.0, x=-28, y=48, anchor="ne")
-        ctk.CTkButton(close, text="✕", width=38, height=38, corner_radius=19, fg_color="transparent",
-                      border_width=2, border_color=p["muted"], text_color=p["muted"], hover_color=p["hover"],
-                      font=font(14, "bold"), command=self.close_settings).pack()
-        label(close, p, "ESC", "caps", anchor="center").pack(pady=(4, 0))
+        close.place(relx=1.0, x=-28, y=24, anchor="ne")
+        ctk.CTkButton(close, text="", image=icon("x", p["muted"], 16), width=38, height=38, corner_radius=19,
+                      fg_color="transparent", border_width=1, border_color=p["line"], hover_color=p["panel2"],
+                      command=self.close_settings).pack()
+        label(close, p, "ESC", font=mono(10, "bold"), text_color=p["muted"], anchor="center").pack(pady=(4, 0))
         self.render_settings_page()
         if self.dirty:
             self.show_unsaved_bar()
 
+    def _paint_settings_nav(self) -> None:
+        p = self.pal
+        for key, b in self.settings_nav.items():
+            on = key == self.settings_page
+            b.configure(fg_color=p["panel2"] if on else "transparent", hover_color=p["panel2"],
+                        text_color=p["text"] if on else p["muted"], font=font(14, "bold" if on else "normal"),
+                        border_width=1 if on else 0, border_color=p["line"])
+
     def _settings_select(self, key: str) -> None:
         self.settings_page = key
-        for k, item in self.settings_nav.items():
-            item.set_selected(k == key)
+        self._paint_settings_nav()
         self.render_settings_page()
 
     def render_settings_page(self) -> None:
         p, b = self.pal, self.settings_body
         for w in b.winfo_children():
             w.destroy()
-        label(b, p, dict(SETTINGS_PAGES)[self.settings_page], "title").pack(anchor="w", pady=(0, 16))
+        label(b, p, dict(SETTINGS_PAGES)[self.settings_page], "title").pack(anchor="w", pady=(0, 18))
         getattr(self, f"settings_{self.settings_page}")(b)
+        ctk.CTkFrame(b, fg_color="transparent", height=80).pack()
 
     def _global_switch(self, parent, key: str, text: str, default=True):
         var = tk.BooleanVar(value=bool(self.cfg.get(key, default)))
@@ -959,7 +1124,7 @@ class Editor:
         m["color"] = ""
         self.cfg["modes"].insert(self.mi + 1, m)
         self.mi += 1
-        self.changed("rail side main")
+        self.changed("deck tabs main")
 
     def del_mode(self):
         if not messagebox.askyesno("Delete mode", f"Delete the mode '{self.mode['name']}'?"):
@@ -968,7 +1133,7 @@ class Editor:
         self.mi = min(self.mi, len(self.cfg["modes"]) - 1)
         self.ai = 0 if self.mode and self.mode["apps"] else -1
         self.section = "apps"
-        self.changed("rail side main")
+        self.changed("deck tabs main")
 
     def move_mode(self, step: int):
         j = self.mi + step
@@ -976,7 +1141,7 @@ class Editor:
         if 0 <= j < len(modes):
             modes[self.mi], modes[j] = modes[j], modes[self.mi]
             self.mi = j
-            self.changed("rail side main")
+            self.changed("deck tabs main")
 
     # ================================================================== apps
     def _new_app(self, **kw) -> dict:
@@ -1133,7 +1298,7 @@ class Editor:
             from .daemon import start_background_app
             start_background_app()
             if not self.settings_open:
-                self.root.after(1500, self.render_sidebar)
+                self.root.after(1500, self.render_top)
         if not self.settings_open:
             self.render_main()
         return True
@@ -1184,6 +1349,7 @@ class Editor:
 
 def run_editor() -> None:
     winapi.set_dpi_aware()
+    fonts.load()
     root = ctk.CTk()
     Editor(root)
     root.mainloop()
